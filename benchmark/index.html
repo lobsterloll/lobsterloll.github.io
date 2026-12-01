@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>WebBench — PC & Laptop Hardware Benchmark</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">Browser Hardware Benchmark</p>
+        <h1>WebBench</h1>
+        <p class="subtitle">
+          Measures CPU, GPU, and NPU / AI inference throughput directly in your browser using Web Workers, WebGPU, WebGL2, and WebNN.
+        </p>
+      </div>
+      <div class="hero-actions">
+        <button id="run-all-btn" class="btn-primary" type="button">Run Full Benchmark</button>
+        <div class="run-sub-actions">
+          <button id="run-cpu-btn" class="btn-secondary" type="button">CPU Only</button>
+          <button id="run-gpu-btn" class="btn-secondary" type="button">GPU Only</button>
+          <button id="run-npu-btn" class="btn-secondary" type="button">NPU / AI Only</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="status-bar" aria-live="polite">
+      <div class="status-row">
+        <span id="status-text">Ready to benchmark.</span>
+        <span id="status-percent" class="mono">0%</span>
+      </div>
+      <progress id="progress-bar" value="0" max="100"></progress>
+    </section>
+
+    <section class="overall-card" aria-label="Overall Score">
+      <div class="overall-main">
+        <span class="label">Overall Composite Score</span>
+        <div id="overall-score" class="score-big mono">—</div>
+        <p id="overall-tier" class="tier-text">Run a full benchmark to calculate your composite score.</p>
+      </div>
+      <dl class="system-specs">
+        <div>
+          <dt>Logical Cores</dt>
+          <dd id="spec-cores" class="mono">Detecting…</dd>
+        </div>
+        <div>
+          <dt>RAM (Reported)</dt>
+          <dd id="spec-memory" class="mono">Detecting…</dd>
+        </div>
+        <div>
+          <dt>GPU Backend</dt>
+          <dd id="spec-gpu" class="mono">Detecting…</dd>
+        </div>
+        <div>
+          <dt>NPU (WebNN)</dt>
+          <dd id="spec-npu" class="mono">Detecting…</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="cards-grid" aria-label="Subsystem Benchmarks">
+      <article class="card">
+        <header class="card-header">
+          <div>
+            <h2>CPU</h2>
+            <p class="card-desc">Single-core &amp; multi-core compute</p>
+          </div>
+          <span id="cpu-score" class="score-badge mono">—</span>
+        </header>
+        <dl class="metrics">
+          <div>
+            <dt>Single-Core</dt>
+            <dd id="cpu-single" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Multi-Core</dt>
+            <dd id="cpu-multi" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Scaling</dt>
+            <dd id="cpu-scaling" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd id="cpu-status">Idle</dd>
+          </div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <header class="card-header">
+          <div>
+            <h2>GPU</h2>
+            <p class="card-desc">WebGPU compute &amp; WebGL2 render</p>
+          </div>
+          <span id="gpu-score" class="score-badge mono">—</span>
+        </header>
+        <dl class="metrics">
+          <div>
+            <dt>Compute (WebGPU)</dt>
+            <dd id="gpu-compute" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Render (WebGL2)</dt>
+            <dd id="gpu-render" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Precision</dt>
+            <dd id="gpu-precision" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd id="gpu-status">Idle</dd>
+          </div>
+        </dl>
+        <canvas id="gpu-canvas" width="320" height="120" aria-label="GPU render benchmark viewport"></canvas>
+      </article>
+
+      <article class="card">
+        <header class="card-header">
+          <div>
+            <h2>NPU / AI Inference</h2>
+            <p class="card-desc">Neural network dense layer throughput</p>
+          </div>
+          <span id="npu-score" class="score-badge mono">—</span>
+        </header>
+        <dl class="metrics">
+          <div>
+            <dt>Execution Path</dt>
+            <dd id="npu-path" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Throughput</dt>
+            <dd id="npu-throughput" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Latency / Pass</dt>
+            <dd id="npu-latency" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd id="npu-status">Idle</dd>
+          </div>
+        </dl>
+      </article>
+    </section>
+
+    <section class="notes">
+      <h2>About Web-Based Benchmarking</h2>
+      <ul>
+        <li><strong>CPU:</strong> Uses dedicated Web Workers across all reported logical cores. Measures browser JS/JIT integer, floating-point, and matrix throughput.</li>
+        <li><strong>GPU:</strong> Uses WebGPU compute shaders (with CPU fallback if unavailable) plus a WebGL2 shader render pass.</li>
+        <li><strong>NPU:</strong> Probes <code>navigator.ml</code> (WebNN <code>deviceType: "npu"</code>). Because most browsers do not yet expose dedicated NPU hardware by default, it falls back to WebGPU (<code>f16</code>/<code>f32</code>) or CPU neural-network inference and reports the exact execution path used.</li>
+        <li><strong>Tip:</strong> Close heavy background tabs and plug in your laptop for consistent results.</li>
+      </ul>
+    </section>
+  </main>
+
+  <script src="workers/cpu-worker.js" defer></script>
+  <script src="workers/gpu-worker.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
