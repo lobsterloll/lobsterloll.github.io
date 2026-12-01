@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Dream Garage 3D</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      overflow: hidden;
+      background: #0b0e14;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #hud-top {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .pill {
+      background: rgba(15, 18, 24, 0.82);
+      border: 1px solid #2b3548;
+      border-radius: 10px;
+      padding: 10px 14px;
+      backdrop-filter: blur(8px);
+      pointer-events: auto;
+    }
+    .title { font-size: 16px; font-weight: 700; }
+    .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    #crosshair {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      width: 10px;
+      height: 10px;
+      margin: -5px 0 0 -5px;
+      border: 2px solid rgba(255, 255, 255, 0.7);
+      border-radius: 50%;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #controls-hint {
+      position: fixed;
+      bottom: 14px;
+      left: 14px;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    #inspector {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      width: 320px;
+      display: none;
+      z-index: 20;
+    }
+    #inspector h3 { font-size: 15px; margin-bottom: 4px; }
+    #inspector .meta { font-size: 12px; color: #94a3b8; margin-bottom: 8px; }
+    #inspector .price { font-size: 14px; font-weight: 700; color: #4ade80; margin-bottom: 8px; }
+    #inspector .detail { font-size: 12px; color: #cbd5e1; white-space: pre-wrap; margin-top: 6px; }
+    #inspector button {
+      margin-top: 10px;
+      background: #334155;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    #refresh-btn {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud-top">
+    <div class="pill">
+      <div class="title" id="garage-title">Dream Garage 3D</div>
+      <div class="sub" id="garage-stats">Loading garage...</div>
+    </div>
+    <div class="pill">
+      <button id="refresh-btn" onclick="loadGarage()">Sync Garage</button>
+    </div>
+  </div>
+
+  <div id="crosshair"></div>
+
+  <div class="pill" id="controls-hint">
+    <b>Click scene</b> to look around (Esc to unlock) &nbsp;•&nbsp;
+    <b>W A S D / Arrows</b> to walk &nbsp;•&nbsp;
+    <b>Shift</b> sprint &nbsp;•&nbsp;
+    <b>Click a car</b> to inspect
+  </div>
+
+  <div class="pill" id="inspector">
+    <h3 id="insp-title"></h3>
+    <div class="meta" id="insp-meta"></div>
+    <div class="price" id="insp-price"></div>
+    <div class="detail" id="insp-mods"></div>
+    <div class="detail" id="insp-notes"></div>
+    <button onclick="document.getElementById('inspector').style.display='none'">Close</button>
+  </div>
+
+  <script src="/three.min.js"></script>
+  <script>
+    const ROLE_COLORS = {
+      Daily: "#2563eb",
+      Track: "#dc2626",
+      Weekend: "#059669",
+      Project: "#d97706",
+      Show: "#7c3aed"
+    };
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0e14);
+    scene.fog = new THREE.Fog(0x0b0e14, 18, 55);
+
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 120);
+    camera.position.set(0, 1.65, 9);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // Lighting
+    scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+    const dirLight = new THREE.DirectionalLight(0xe2e8f0, 0.85);
+    dirLight.position.set(6, 12, 8);
+    scene.add(dirLight);
+
+    const carGroup = new THREE.Group();
+    scene.add(carGroup);
+    const envGroup = new THREE.Group();
+    scene.add(envGroup);
+
+    const texLoader = new THREE.TextureLoader();
+    const clickableMeshes = [];
+    let roomBounds = { minX: -14, maxX: 14, minZ: -14, maxZ: 14 };
+
+    function makePlaceholderTexture(label, accentHex) {
+      const c = document.createElement("canvas");
+      c.width = 512; c.height = 256;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#171c26";
+      ctx.fillRect(0, 0, 512, 256);
+      ctx.fillStyle = accentHex || "#3b82f6";
+      ctx.fillRect(0, 0, 512, 14);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "bold 24px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(label, 256, 134);
+      return new THREE.CanvasTexture(c);
+    }
+
+    function makeSignMesh(car) {
+      const c = document.createElement("canvas");
+      c.width = 512; c.height = 128;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "rgba(15, 18, 24, 0.9)";
+      ctx.fillRect(0, 0, 512, 128);
+      ctx.strokeStyle = ROLE_COLORS[car.role] || "#3b82f6";
+      ctx.lineWidth = 6;
+      ctx.strokeRect(3, 3, 506, 122);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 28px sans-serif";
+      ctx.fillText(car.title.slice(0, 30), 20, 48);
+      ctx.fillStyle = "#4ade80";
+      ctx.font = "bold 24px sans-serif";
+      ctx.fillText("$" + Number(car.estimated_price || 0).toLocaleString(), 20, 94);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "20px sans-serif";
+      ctx.fillText((car.role || "CAR").toUpperCase(), 360, 94);
+
+      const tex = new THREE.CanvasTexture(c);
+      const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 0.65), mat);
+      return mesh;
+    }
+
+    function buildRoom(carCount) {
+      while (envGroup.children.length) envGroup.remove(envGroup.children[0]);
+      const cols = Math.max(2, Math.min(4, carCount || 2));
+      const rows = Math.max(1, Math.ceil((carCount || 1) / cols));
+      const width = Math.max(16, cols * 6 + 4);
+      const depth = Math.max(18, rows * 8 + 8);
+      roomBounds = {
+        minX: -width / 2 + 1.2,
+        maxX: width / 2 - 1.2,
+        minZ: -depth / 2 + 1.2,
+        maxZ: depth / 2 - 1.2
+      };
+
+      // Epoxy floor + grid
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(width, depth),
+        new THREE.MeshStandardMaterial({ color: 0x141923, roughness: 0.35, metalness: 0.2 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      envGroup.add(floor);
+
+      const grid = new THREE.GridHelper(Math.max(width, depth), Math.max(width, depth), 0x263248, 0x1c2434);
+      grid.position.y = 0.01;
+      envGroup.add(grid);
+
+      // Walls & ceiling
+      const wallH = 5.2;
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0x1b2230, roughness: 0.8 });
+      const backWall = new THREE.Mesh(new THREE.PlaneGeometry(width, wallH), wallMat);
+      backWall.position.set(0, wallH / 2, -depth / 2);
+      envGroup.add(backWall);
+
+      const frontWall = new THREE.Mesh(new THREE.PlaneGeometry(width, wallH), wallMat);
+      frontWall.position.set(0, wallH / 2, depth / 2);
+      frontWall.rotation.y = Math.PI;
+      envGroup.add(frontWall);
+
+      const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(depth, wallH), wallMat);
+      leftWall.position.set(-width / 2, wallH / 2, 0);
+      leftWall.rotation.y = Math.PI / 2;
+      envGroup.add(leftWall);
+
+      const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(depth, wallH), wallMat);
+      rightWall.position.set(width / 2, wallH / 2, 0);
+      rightWall.rotation.y = -Math.PI / 2;
+      envGroup.add(rightWall);
+
+      // Garage door on front wall
+      const door = new THREE.Mesh(
+        new THREE.PlaneGeometry(6.5, 3.6),
+        new THREE.MeshStandardMaterial({ color: 0x2a3345, roughness: 0.5, metalness: 0.4 })
+      );
+      door.position.set(0, 1.8, depth / 2 - 0.03);
+      door.rotation.y = Math.PI;
+      envGroup.add(door);
+
+      // Ceiling light bars
+      for (let z = -depth / 2 + 4; z < depth / 2; z += 6) {
+        const bar = new THREE.Mesh(
+          new THREE.BoxGeometry(width * 0.65, 0.08, 0.25),
+          new THREE.MeshBasicMaterial({ color: 0xe2e8f0 })
+        );
+        bar.position.set(0, wallH - 0.15, z);
+        envGroup.add(bar);
+      }
+    }
+
+    function faceMaterial(url, label, accent) {
+      if (!url) {
+        return new THREE.MeshStandardMaterial({
+          map: makePlaceholderTexture(label, accent),
+          roughness: 0.4
+        });
+      }
+      const tex = texLoader.load(url);
+      return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35 });
+    }
+
+    function buildCars(cars) {
+      while (carGroup.children.length) carGroup.remove(carGroup.children[0]);
+      clickableMeshes.length = 0;
+
+      const cols = Math.max(2, Math.min(4, cars.length || 2));
+      const spacingX = 5.4;
+      const spacingZ = 7.4;
+
+      cars.forEach((car, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = (col - (cols - 1) / 2) * spacingX;
+        const z = -((Math.ceil(cars.length / cols) - 1) / 2 - row) * spacingZ - 1;
+        const accent = ROLE_COLORS[car.role] || "#3b82f6";
+
+        // Bay outline on floor
+        const bay = new THREE.Mesh(
+          new THREE.PlaneGeometry(3.2, 5.4),
+          new THREE.MeshBasicMaterial({ color: 0x0f131c })
+        );
+        bay.rotation.x = -Math.PI / 2;
+        bay.position.set(x, 0.015, z);
+        carGroup.add(bay);
+
+        // 5-picture car cube (+X right, -X left, +Y top, -Y bottom, +Z front, -Z back)
+        const v = car.views || {};
+        const mats = [
+          faceMaterial(v.right, "RIGHT", accent),
+          faceMaterial(v.left, "LEFT", accent),
+          faceMaterial(v.top, "TOP", accent),
+          new THREE.MeshStandardMaterial({ color: 0x090b10 }),
+          faceMaterial(v.front, "FRONT", accent),
+          faceMaterial(v.back, "BACK", accent)
+        ];
+
+        const cube = new THREE.Mesh(new THREE.BoxGeometry(2.05, 1.38, 4.45), mats);
+        cube.position.set(x, 0.72, z);
+        cube.userData.car = car;
+        carGroup.add(cube);
+        clickableMeshes.push(cube);
+
+        const sign = makeSignMesh(car);
+        sign.position.set(x, 2.15, z);
+        carGroup.add(sign);
+      });
+    }
+
+    async function loadGarage() {
+      const resp = await fetch("/api/garage");
+      const data = await resp.json();
+      document.getElementById("garage-title").textContent = data.garage_name + " — 3D";
+      document.getElementById("garage-stats").textContent =
+        `${data.stats.car_count} Cars  •  $${Number(data.stats.total_value || 0).toLocaleString()}`;
+      buildRoom(data.cars.length);
+      buildCars(data.cars);
+    }
+
+    // First-person walking & look controls
+    let yaw = 0, pitch = -0.05;
+    let dragging = false, lastX = 0, lastY = 0;
+    const keys = {};
+
+    window.addEventListener("keydown", (e) => { keys[e.code] = true; });
+    window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+
+    renderer.domElement.addEventListener("click", () => {
+      if (document.pointerLockElement !== renderer.domElement) {
+        renderer.domElement.requestPointerLock?.();
+      } else {
+        inspectCenterCar();
+      }
+    });
+
+    renderer.domElement.addEventListener("mousedown", (e) => {
+      dragging = true; lastX = e.clientX; lastY = e.clientY;
+    });
+    window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("mousemove", (e) => {
+      if (document.pointerLockElement === renderer.domElement) {
+        yaw -= e.movementX * 0.0022;
+        pitch -= e.movementY * 0.0022;
+      } else if (dragging) {
+        yaw -= (e.clientX - lastX) * 0.004;
+        pitch -= (e.clientY - lastY) * 0.004;
+        lastX = e.clientX; lastY = e.clientY;
+      }
+      pitch = Math.max(-1.2, Math.min(1.2, pitch));
+    });
+
+    const raycaster = new THREE.Raycaster();
+    function inspectCenterCar() {
+      raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+      const hits = raycaster.intersectObjects(clickableMeshes, false);
+      if (!hits.length) return;
+      const car = hits[0].object.userData.car;
+      if (!car) return;
+      document.getElementById("insp-title").textContent = car.title;
+      document.getElementById("insp-meta").textContent =
+        [car.trim, car.color, car.role].filter(Boolean).join(" • ");
+      document.getElementById("insp-price").textContent =
+        "$" + Number(car.estimated_price || 0).toLocaleString();
+      document.getElementById("insp-mods").textContent =
+        car.mods ? "Mods:\n" + car.mods : "";
+      document.getElementById("insp-notes").textContent =
+        car.notes ? "Notes:\n" + car.notes : "";
+      document.getElementById("inspector").style.display = "block";
+    }
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.1);
+      const speed = (keys["ShiftLeft"] || keys["ShiftRight"]) ? 9.5 : 5.0;
+
+      const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+      const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+      if (keys["KeyW"] || keys["ArrowUp"]) camera.position.addScaledVector(forward, speed * dt);
+      if (keys["KeyS"] || keys["ArrowDown"]) camera.position.addScaledVector(forward, -speed * dt);
+      if (keys["KeyD"] || keys["ArrowRight"]) camera.position.addScaledVector(right, speed * dt);
+      if (keys["KeyA"] || keys["ArrowLeft"]) camera.position.addScaledVector(right, -speed * dt);
+
+      camera.position.x = Math.max(roomBounds.minX, Math.min(roomBounds.maxX, camera.position.x));
+      camera.position.z = Math.max(roomBounds.minZ, Math.min(roomBounds.maxZ, camera.position.z));
+      camera.rotation.order = "YXZ";
+      camera.rotation.y = yaw;
+      camera.rotation.x = pitch;
+
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    loadGarage();
+    animate();
+  </script>
+</body>
+</html>
