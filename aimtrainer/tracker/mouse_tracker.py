@@ -337,6 +337,7 @@ class MouseTrackerEngine:
         in_flick = False
         flick_dx = 0.0
         flick_dy = 0.0
+        last_move_time = start_time
         settling = False
         settle_start = 0.0
         corr_dx = 0.0
@@ -365,12 +366,26 @@ class MouseTrackerEngine:
             flick_dx = flick_dy = corr_dx = corr_dy = prev_cdx = prev_cdy = 0.0
             reversals = 0
 
+        def start_settle(now: float):
+            nonlocal in_flick, flick_dx, flick_dy, settling, settle_start, corr_dx, corr_dy, reversals, prev_cdx, prev_cdy
+            in_flick = False
+            if math.hypot(flick_dx, flick_dy) >= 18:
+                sector = angle_to_sector(flick_dx, flick_dy)
+                self.stats["flicks_detected"] += 1
+                self.stats["direction_counts"][sector] += 1
+                settling = True
+                settle_start = now
+                corr_dx = corr_dy = prev_cdx = prev_cdy = 0.0
+                reversals = 0
+            else:
+                flick_dx = flick_dy = 0.0
+
         raw_buf = (ctypes.c_ubyte * 128)()
         hdr_size = ctypes.sizeof(RAWINPUTHEADER)
 
         with self.log_path.open("w", encoding="utf-8") as fp:
             def wnd_proc(hwnd, msg, wparam, lparam):
-                nonlocal prev_ns, last_flush, in_flick, flick_dx, flick_dy
+                nonlocal prev_ns, last_flush, in_flick, flick_dx, flick_dy, last_move_time
                 nonlocal settling, settle_start, corr_dx, corr_dy, reversals, prev_cdx, prev_cdy
 
                 if msg == WM_INPUT and not self.paused:
@@ -391,30 +406,21 @@ class MouseTrackerEngine:
                                 finalize_settle()
 
                             if dx != 0 or dy != 0:
+                                last_move_time = now
                                 dist = math.hypot(dx, dy)
                                 speed = dist / dt
                                 self.stats["total_distance_px"] += dist
                                 if speed > self.stats["peak_speed"]:
                                     self.stats["peak_speed"] = speed
 
-                                if speed > 850:
+                                if speed > 450:
                                     if settling:
                                         finalize_settle()
                                     in_flick = True
                                     flick_dx += dx
                                     flick_dy += dy
                                 elif in_flick and speed < 220:
-                                    if math.hypot(flick_dx, flick_dy) >= 25:
-                                        sector = angle_to_sector(flick_dx, flick_dy)
-                                        self.stats["flicks_detected"] += 1
-                                        self.stats["direction_counts"][sector] += 1
-                                        settling = True
-                                        settle_start = now
-                                        corr_dx = corr_dy = prev_cdx = prev_cdy = 0.0
-                                        reversals = 0
-                                    else:
-                                        flick_dx = flick_dy = 0.0
-                                    in_flick = False
+                                    start_settle(now)
                                 elif settling:
                                     if prev_cdx * dx + prev_cdy * dy < 0:
                                         reversals += 1
@@ -427,6 +433,8 @@ class MouseTrackerEngine:
 
                             if bflags & RI_MOUSE_LEFT_BUTTON_DOWN:
                                 self.stats["left_clicks"] += 1
+                                if in_flick:
+                                    start_settle(now)
                                 finalize_settle()
                                 fp.write(json.dumps({"t_us": t_us, "ev": "left_down"}) + "\n")
                                 self.stats["events_logged"] += 1
@@ -473,10 +481,15 @@ class MouseTrackerEngine:
 
                 if msg == WM_TIMER:
                     now = time.perf_counter_ns() / 1e9
+                    if in_flick and (now - last_move_time) > 0.05:
+                        start_settle(now)
+                    if settling and (now - settle_start) > 0.35:
+                        finalize_settle()
                     if self.stop_event.is_set() or (duration is not None and (now - start_time) >= duration):
                         user32.PostQuitMessage(0)
                         return 0
-                    if (now - last_flush) >= 60.0:
+                    if (now - last_flush) >= 15.0:
+                        fp.flush()
                         self.stats["end_time"] = now
                         summarize_session(self.log_path, self.summary_path, self.stats, self.game, self.dpi, self.sens)
                         summarize_session(self.log_path, self.latest_path, self.stats, self.game, self.dpi, self.sens)
