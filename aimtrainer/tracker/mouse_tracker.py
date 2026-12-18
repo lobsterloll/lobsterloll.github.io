@@ -768,7 +768,7 @@ def main():
     parser = argparse.ArgumentParser(description="Background Windows mouse activity & AI sensitivity profiler")
     parser.add_argument("--hz", type=int, default=200, help="Polling rate in Hz (default: 200)")
     parser.add_argument("--duration", type=float, default=None, help="Optional duration in seconds (headless)")
-    default_out = (Path.home() / "AimCalibrateSessions") if getattr(sys, "frozen", False) else Path("tracker/sessions")
+    default_out = Path("D:/AimCalibrateSessions") if Path("D:/").exists() else (Path.home() / "AimCalibrateSessions")
     parser.add_argument("--out", type=Path, default=default_out, help="Output directory")
     parser.add_argument("--game", choices=list(GAME_SPECS.keys()), default="valorant", help="Base game preset")
     parser.add_argument("--dpi", type=float, default=800, help="Mouse DPI (default: 800)")
