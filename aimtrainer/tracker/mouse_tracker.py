@@ -451,7 +451,7 @@ class MouseTrackerEngine:
                                 fp.write(json.dumps({"t_us": t_us, "ev": "right_up"}) + "\n")
                                 self.stats["events_logged"] += 1
 
-                            prev_ns = now
+                            prev_ns = now_ns
                     return 0
 
                 if msg == WM_TRAYICON:
