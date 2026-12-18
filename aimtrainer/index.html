@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AimCalibrate — 3D Aim Trainer &amp; Directional Sensitivity Finder</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="src/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>AimCalibrate</h1>
+    </div>
+
+    <form id="setup-form" class="toolbar-setup" novalidate>
+      <div class="tool-group">
+        <label for="game-select">Game</label>
+        <select id="game-select" name="game">
+          <option value="valorant">Valorant</option>
+          <option value="cs2">CS2 / Source</option>
+          <option value="apex">Apex Legends</option>
+          <option value="overwatch">Overwatch 2</option>
+          <option value="fortnite">Fortnite (%)</option>
+          <option value="custom">Custom (cm/360°)</option>
+        </select>
+      </div>
+
+      <span class="toolbar-sep" aria-hidden="true"></span>
+
+      <div class="tool-group tool-sm">
+        <label for="dpi-input">DPI</label>
+        <input type="number" id="dpi-input" name="dpi" min="100" max="20000" step="50" value="800" required>
+      </div>
+
+      <span class="toolbar-sep" aria-hidden="true"></span>
+
+      <div class="tool-group tool-sm" id="sens-field">
+        <label for="sens-input" id="sens-label">Sens</label>
+        <input type="number" id="sens-input" name="sens" min="0.01" max="100" step="0.01" value="0.35" required>
+      </div>
+
+      <span class="toolbar-sep" aria-hidden="true"></span>
+
+      <div class="sens-pill" aria-live="polite">
+        <strong id="cm360-value">46.7 cm / 360°</strong>
+        <span id="edpi-value">eDPI 280</span>
+        <span class="pv-status" id="pv-status" hidden>
+          <span>8-Axis</span>
+          <button type="button" id="btn-clear-pv" class="btn-link">Reset</button>
+        </span>
+      </div>
+    </form>
+
+    <div class="topbar-actions">
+      <a href="tracker/AimCalibrateTracker.exe" download="AimCalibrateTracker.exe" id="btn-download-tracker" class="btn btn-download btn-sm">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Download Tracker
+      </a>
+      <button type="button" id="btn-mute" class="btn btn-ghost btn-sm" aria-pressed="false">
+        Sound: On
+      </button>
+      <button type="button" id="btn-crosshair" class="btn btn-ghost btn-sm">
+        Crosshair
+      </button>
+    </div>
+  </header>
+
+  <main class="stage-area" aria-label="Aim training arena">
+    <div class="arena-wrapper" id="arena-wrapper">
+      <canvas id="arena-canvas" width="1280" height="720"></canvas>
+
+      <div class="hud" id="hud" hidden>
+        <div class="hud-pill">
+          <span class="hud-label" id="hud-stage">Stage 1/5</span>
+          <strong id="hud-timer">00:16</strong>
+        </div>
+        <div class="hud-pill">
+          <span class="hud-label">Score</span>
+          <strong id="hud-score">0</strong>
+        </div>
+        <div class="hud-pill">
+          <span class="hud-label">Hits</span>
+          <strong id="hud-hits">0</strong>
+        </div>
+        <div class="hud-pill">
+          <span class="hud-label">Accuracy</span>
+          <strong id="hud-acc">100%</strong>
+        </div>
+        <div class="hud-pill">
+          <span class="hud-label">Sens</span>
+          <strong id="hud-sens">46.7 cm/360°</strong>
+        </div>
+      </div>
+
+      <div class="arena-overlay" id="arena-overlay">
+        <div class="overlay-card start-card" id="idle-card">
+          <div class="start-header">
+            <span class="eyebrow">8-Axis Biomechanical Calibration</span>
+            <h2>Select Training Mode</h2>
+          </div>
+
+          <fieldset class="mode-grid">
+            <legend class="visually-hidden">Training Mode</legend>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="calibration" checked>
+              <span class="mode-body">
+                <span class="mode-title-row">
+                  <strong>Sensitivity Calibration</strong>
+                  <span class="mode-tag">5-Stage</span>
+                </span>
+                <small>0.8× / 1.0× / 1.2× + 8-axis profile</small>
+              </span>
+            </label>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="gridshot">
+              <span class="mode-body">
+                <strong>Gridshot</strong>
+                <small>3 simultaneous spheres · Speed &amp; rhythm</small>
+              </span>
+            </label>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="sixshot">
+              <span class="mode-body">
+                <strong>Sixshot</strong>
+                <small>6 tiny spheres · Precision &amp; micro-flicks</small>
+              </span>
+            </label>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="vector">
+              <span class="mode-body">
+                <strong>Spidershot 360°</strong>
+                <small>Center-reset 8-axis directional balance</small>
+              </span>
+            </label>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="tracking">
+              <span class="mode-body">
+                <strong>Strafetrack</strong>
+                <small>Smooth velocity &amp; direction reversals</small>
+              </span>
+            </label>
+
+            <label class="mode-card">
+              <input type="radio" name="mode" form="setup-form" value="reflex">
+              <span class="mode-body">
+                <strong>Reflex Speed Dots</strong>
+                <small>700ms disappearing targets · Pure reaction</small>
+              </span>
+            </label>
+          </fieldset>
+
+          <div class="start-actions">
+            <button type="button" id="btn-overlay-start" class="btn btn-primary btn-lg">
+              Lock Cursor &amp; Start
+            </button>
+            <span class="hint">Press <kbd>ESC</kbd> anytime to pause</span>
+          </div>
+          <p class="error-text" id="pointer-error" role="status" hidden></p>
+        </div>
+
+        <div class="overlay-card results-card" id="results-card" hidden>
+          <div class="results-header">
+            <div>
+              <span class="eyebrow" id="results-mode-label">Calibration Complete</span>
+              <h2>Sensitivity Recommendation</h2>
+            </div>
+            <div class="results-badges">
+              <span class="rank-pill" id="rank-pill">Diamond · 21,400</span>
+              <span class="confidence-pill" id="confidence-pill">High Confidence</span>
+            </div>
+          </div>
+
+          <div class="rec-hero">
+            <div class="rec-main">
+              <span class="rec-label">Recommended for <span id="rec-game-name">Valorant</span></span>
+              <strong class="rec-value" id="rec-game-sens">0.31</strong>
+              <span class="rec-delta" id="rec-delta">-11% vs current (0.35)</span>
+            </div>
+            <div class="rec-physical">
+              <span class="rec-label">Physical 360°</span>
+              <strong id="rec-cm360">52.4 cm</strong>
+              <span class="rec-sub" id="rec-in360">20.6 in / 360°</span>
+            </div>
+          </div>
+
+          <p class="rec-diagnosis" id="rec-diagnosis"></p>
+
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <span class="metric-label">Flick Bias</span>
+              <strong id="m-bias">+8.4%</strong>
+              <small id="m-bias-note">Slight overshoot</small>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Accuracy</span>
+              <strong id="m-acc">84%</strong>
+              <small id="m-hits">22 / 26 shots</small>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Flick / Settle</span>
+              <strong id="m-ttk">280 + 132 ms</strong>
+              <small id="m-jitter">Low micro-jitter</small>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Tracking On-Target</span>
+              <strong id="m-track">68%</strong>
+              <small id="m-track-note">Balanced lead/lag</small>
+            </div>
+          </div>
+
+          <div class="vector-panel">
+            <div class="chart-header">
+              <span>8-Axis Directional Sensitivity Profile</span>
+              <span class="pv-summary-tag" id="pv-axes-summary">Equalizing 8 directions</span>
+            </div>
+            <div class="pv-grid">
+              <canvas id="radar-canvas" width="240" height="210"></canvas>
+              <dl class="vector-list" id="vector-list"></dl>
+            </div>
+          </div>
+
+          <div class="next-drill-banner" id="next-drill-banner">
+            <div>
+              <span class="eyebrow">Recommended Next Drill</span>
+              <strong id="next-drill-name">Micro-Precision Cluster</strong>
+              <p id="next-drill-reason"></p>
+            </div>
+            <button type="button" id="btn-next-drill" class="btn btn-ghost btn-sm">
+              Train This
+            </button>
+          </div>
+
+          <details class="game-conversions">
+            <summary>Converted Sensitivity for Other Games</summary>
+            <dl class="conv-list" id="conv-list"></dl>
+          </details>
+
+          <div class="results-actions">
+            <button type="button" id="btn-apply-pv" class="btn btn-primary">
+              Apply Directional Profile &amp; Test
+            </button>
+            <button type="button" id="btn-apply-sens" class="btn btn-ghost">
+              Apply Uniform Sens Only
+            </button>
+            <button type="button" id="btn-retry" class="btn btn-ghost">
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="crosshair-dialog" closedby="any" aria-labelledby="crosshair-title">
+    <form method="dialog" class="dialog-form">
+      <div class="dialog-header">
+        <h2 id="crosshair-title">Crosshair Settings</h2>
+        <button type="submit" value="close" class="btn btn-ghost btn-sm" aria-label="Close crosshair settings">✕</button>
+      </div>
+
+      <div class="field">
+        <label for="ch-color">Color</label>
+        <input type="color" id="ch-color" value="#0284c7">
+      </div>
+
+      <div class="field">
+        <label for="ch-size">Line Length (<span id="ch-size-val">8</span>px)</label>
+        <input type="range" id="ch-size" min="2" max="20" value="8">
+      </div>
+
+      <div class="field">
+        <label for="ch-gap">Center Gap (<span id="ch-gap-val">4</span>px)</label>
+        <input type="range" id="ch-gap" min="0" max="14" value="4">
+      </div>
+
+      <div class="field checkbox-row">
+        <input type="checkbox" id="ch-dot" checked>
+        <label for="ch-dot">Show Center Dot</label>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="submit" value="done" class="btn btn-primary">Done</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
