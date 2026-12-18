@@ -149,6 +149,8 @@ function syncSetup() {
     crosshair: getCrosshairConfig(),
   });
 
+  localStorage.setItem('aimcalibrate_setup', JSON.stringify({ gameKey, dpi, sens }));
+
   return { gameKey, dpi, sens, cm360 };
 }
 
@@ -428,5 +430,14 @@ els.chColor.addEventListener('input', updateCrosshairInputs);
 els.chSize.addEventListener('input', updateCrosshairInputs);
 els.chGap.addEventListener('input', updateCrosshairInputs);
 els.chDot.addEventListener('change', updateCrosshairInputs);
+
+try {
+  const saved = JSON.parse(localStorage.getItem('aimcalibrate_setup') || 'null');
+  if (saved) {
+    if (saved.gameKey && GAME_PRESETS[saved.gameKey]) els.gameSelect.value = saved.gameKey;
+    if (saved.dpi >= 100) els.dpiInput.value = String(saved.dpi);
+    if (saved.sens >= 0.01) els.sensInput.value = String(saved.sens);
+  }
+} catch {}
 
 syncSetup();

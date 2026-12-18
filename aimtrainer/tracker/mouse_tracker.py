@@ -301,6 +301,19 @@ class MouseTrackerEngine:
         self.log_path = self.out_dir / f"mouse_{stamp}.jsonl"
         self.summary_path = self.out_dir / f"summary_{stamp}.json"
         self.latest_path = self.out_dir / "summary_latest.json"
+        self.settings_path = self.out_dir / "settings.json"
+
+        if self.settings_path.exists():
+            try:
+                saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                if saved.get("game") in GAME_SPECS:
+                    self.game = saved["game"]
+                if isinstance(saved.get("dpi"), (int, float)) and saved["dpi"] >= 50:
+                    self.dpi = float(saved["dpi"])
+                if isinstance(saved.get("sens"), (int, float)) and saved["sens"] >= 0.01:
+                    self.sens = float(saved["sens"])
+            except Exception:
+                pass
 
         now = time.perf_counter()
         self.stats = {
@@ -324,6 +337,15 @@ class MouseTrackerEngine:
                     self.stats["flick_pairs"] = prev["flick_pairs"][-200:]
             except Exception:
                 pass
+
+    def save_settings(self) -> None:
+        try:
+            self.settings_path.write_text(
+                json.dumps({"game": self.game, "dpi": self.dpi, "sens": self.sens}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     def get_profile(self) -> dict:
         return build_ai_profile(self.stats, self.game, self.dpi, self.sens)
@@ -626,6 +648,7 @@ def launch_gui(engine: MouseTrackerEngine) -> None:
             engine.sens = max(0.01, float(sens_var.get()))
         except ValueError:
             pass
+        engine.save_settings()
 
     game_var.trace_add("write", sync_inputs)
     dpi_var.trace_add("write", sync_inputs)
