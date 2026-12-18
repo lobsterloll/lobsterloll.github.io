@@ -125,6 +125,7 @@ class _RAWMOUSE_BUTTONS(ctypes.Structure):
 
 
 class _RAWMOUSE_UNION(ctypes.Union):
+    _anonymous_ = ("buttons",)
     _fields_ = [
         ("ulButtons", wintypes.ULONG),
         ("buttons", _RAWMOUSE_BUTTONS),
