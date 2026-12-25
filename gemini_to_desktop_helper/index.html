@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f3f0e9">
+  <meta name="description" content="Glass Assistant — A voice and screen-aware Windows desktop helper powered by your own Google Antigravity account.">
+  <title>Glass Assistant — LobsterLoll</title>
+  <link rel="icon" href="/favicon.ico?v=lobster1" sizes="any">
+  <link rel="icon" type="image/png" href="/favicon.png?v=lobster1" sizes="128x128">
+  <link rel="stylesheet" href="/style.css?v=20261105-white-loader">
+  <style>
+    .guide-notice {
+      margin: 2rem 0 2.5rem;
+      padding: 1.4rem 1.6rem;
+      border: 1px solid rgba(17, 17, 17, 0.16);
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.65);
+    }
+    .guide-notice strong {
+      display: block;
+      margin-bottom: 0.45rem;
+      font-size: 1rem;
+    }
+    .guide-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      align-items: center;
+      margin-top: 1.5rem;
+    }
+    .guide-steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 1.25rem;
+      margin: 1.5rem 0 2.5rem;
+    }
+    .guide-card {
+      padding: 1.35rem 1.45rem;
+      border: 1px solid rgba(17, 17, 17, 0.12);
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.5);
+    }
+    .guide-card h3 {
+      margin: 0.4rem 0 0.55rem;
+      font-size: 1.15rem;
+    }
+    .guide-card p, .guide-card li {
+      font-size: 0.96rem;
+      line-height: 1.55;
+    }
+    .guide-card ul {
+      margin: 0.5rem 0 0;
+      padding-left: 1.15rem;
+    }
+    .guide-code {
+      display: inline-block;
+      padding: 0.1rem 0.4rem;
+      border-radius: 6px;
+      background: rgba(17, 17, 17, 0.08);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header" id="top">
+    <nav class="shell nav" aria-label="Main navigation">
+      <a class="brand" href="/"><span class="brand-lobster" aria-hidden="true">🦞</span><span>LobsterLoll<span class="brand-sub">THE LOBORATORY</span></span></a>
+      <div class="nav-links">
+        <a href="/#downloads">All downloads</a>
+        <a href="#setup">Setup</a>
+        <a href="#controls">How to use</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero shell" aria-labelledby="page-title">
+      <div class="hero-topline"><span class="eyebrow">Windows Desktop Assistant</span><span class="edition">APP / 026</span></div>
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <h1 id="page-title">Glass<br><em>Assistant.</em></h1>
+          <p class="hero-intro">A minimal floating voice &amp; screen assistant for Windows. Open apps, games, and folders, type text, steer 3D game cameras, and click or craft across multiple steps — all using your own Google Antigravity account.</p>
+          <div class="guide-actions">
+            <a class="primary-link" href="GlassAssistant-Windows.zip" download="GlassAssistant-Windows.zip">Download Glass Assistant (ZIP) <span aria-hidden="true">↓</span></a>
+            <a class="text-link" href="#setup">Read setup guide <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <div class="hero-aside">
+          <p class="side-label">REQUIREMENTS</p>
+          <p>Windows 10 / 11 (x64)<br>Python 3.10+<br>Your own Google Antigravity sign-in (free, no API key)</p>
+        </div>
+      </div>
+
+      <div class="guide-notice" role="note">
+        <strong>Use your own Gemini / Antigravity account</strong>
+        This download contains no shared API keys or developer credentials. To run the AI brain, install <strong>Google Antigravity</strong> on your PC and sign in with your own Google account — every request runs locally through your own signed-in <span class="guide-code">agy.exe</span> and uses your own free account quota.
+      </div>
+    </section>
+
+    <section class="collection shell" id="setup" aria-labelledby="setup-title">
+      <div class="section-heading">
+        <div><span class="eyebrow">Step-by-step</span><h2 id="setup-title">Setup in<br><em>three steps.</em></h2></div>
+        <p>No terminal experience needed. Double-click the launcher after installing Python and Antigravity.</p>
+      </div>
+
+      <div class="guide-steps">
+        <article class="guide-card">
+          <span class="note-index">01 / PREREQUISITES</span>
+          <h3>Install Python &amp; Antigravity</h3>
+          <p>Install <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python 3.10+</a> (check <strong>Add Python to PATH</strong>) and <a href="https://antigravity.google/download" target="_blank" rel="noopener">Google Antigravity</a>. Open Antigravity once and sign in with your own Google account.</p>
+        </article>
+        <article class="guide-card">
+          <span class="note-index">02 / EXTRACT</span>
+          <h3>Unzip the folder</h3>
+          <p>Download and extract the entire <span class="guide-code">GlassAssistant-Windows.zip</span> folder anywhere on your PC, keeping all files together.</p>
+        </article>
+        <article class="guide-card">
+          <span class="note-index">03 / LAUNCH</span>
+          <h3>Double-click Start Assistant.bat</h3>
+          <p>Double-click <span class="guide-code">Start Assistant.bat</span>. On first launch it automatically installs the required Python packages, then opens the floating glass window (give it ~5s to warm up).</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="collection shell" id="controls" aria-labelledby="controls-title">
+      <div class="section-heading">
+        <div><span class="eyebrow">Controls &amp; tips</span><h2 id="controls-title">How to<br><em>use it.</em></h2></div>
+        <p>Talk with your voice, wake it hands-free, or type commands directly into the glass bar.</p>
+      </div>
+
+      <div class="guide-steps">
+        <article class="guide-card">
+          <span class="note-index">VOICE &amp; TYPING</span>
+          <h3>Talking &amp; Hotkeys</h3>
+          <ul>
+            <li><strong>Tap the glass pill or press <span class="guide-code">F8</span>:</strong> Speak your command; it stops listening automatically ~0.7s after you finish.</li>
+            <li><strong><span class="guide-code">Wake</span> toggle:</strong> Hands-free mode — say <em>"Hey Siri"</em>, <em>"Assistant"</em>, or <em>"Jarvis"</em>.</li>
+            <li><strong>Type:</strong> Enter any command in <em>"Ask anything…"</em> and press Enter.</li>
+          </ul>
+        </article>
+        <article class="guide-card">
+          <span class="note-index">SCREEN VISION</span>
+          <h3>Vision Modes</h3>
+          <ul>
+            <li><strong>Vision: Auto</strong> — Snaps your screen only when you say visual words like <em>"click"</em>, <em>"look"</em>, or <em>"create"</em>.</li>
+            <li><strong>Vision: On</strong> — Sees your screen on every message.</li>
+            <li><strong>Vision: Off</strong> — Text-only mode (fastest, fewest tokens).</li>
+          </ul>
+        </article>
+        <article class="guide-card">
+          <span class="note-index">0-TOKEN SHORTCUTS</span>
+          <h3>Instant Commands</h3>
+          <ul>
+            <li><strong>Open anything:</strong> <em>"open Minecraft"</em>, <em>"open Discord"</em>, <em>"open Downloads"</em></li>
+            <li><strong>3D games:</strong> <em>"walk"</em>, <em>"sprint"</em>, <em>"keep mining"</em>, <em>"turn left/right"</em>, <em>"look up/down"</em>, <em>"jump"</em></li>
+            <li><strong>Interrupt or stop:</strong> Press <span class="guide-code">F8</span> mid-task to add instructions, or say <em>"stop"</em> / press <span class="guide-code">Esc</span>.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shell">
+    <div class="footer-top"><a class="footer-wordmark" href="/">LobsterLoll<span aria-hidden="true">↗</span></a><p>Made for the fun of it.<br>Shared for you to enjoy.</p></div>
+    <div class="footer-bottom"><span>© LobsterLoll · THE LOBORATORY</span><a href="/#downloads">All downloads ↑</a></div>
+  </footer>
+</body>
+</html>

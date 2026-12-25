@@ -1,0 +1,10 @@
+customtkinter
+edge-tts
+mss
+numpy
+pillow
+psutil
+pyautogui
+sounddevice
+SpeechRecognition
+uiautomation
