@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>FacePictureTo3D — Smart Character Creator</title>
+    <script type="module" crossorigin src="./assets/index-BD2JmHLW.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CaVNjBvF.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <main class="viewport-area">
+        <canvas id="viewport"></canvas>
+
+        <header class="viewport-header">
+          <div class="brand">
+            <span class="brand-badge">AI 捏脸</span>
+            <h1>Photo-to-3D Face Studio</h1>
+          </div>
+          <div class="toolbar">
+            <div class="btn-group" role="group" aria-label="Camera views">
+              <button type="button" class="tool-btn active" data-cam="front">Front</button>
+              <button type="button" class="tool-btn" data-cam="threeQuarter">3/4</button>
+              <button type="button" class="tool-btn" data-cam="profile">Profile</button>
+            </div>
+            <div class="btn-group" role="group" aria-label="Lighting">
+              <button type="button" class="tool-btn active" data-light="studio">Studio</button>
+              <button type="button" class="tool-btn" data-light="warm">Warm</button>
+              <button type="button" class="tool-btn" data-light="dramatic">Dramatic</button>
+            </div>
+            <button type="button" id="wireframe-btn" class="tool-btn">Wireframe</button>
+          </div>
+        </header>
+
+        <aside id="photo-preview-card" class="photo-preview-card hidden">
+          <div class="preview-header">
+            <span>Detected Landmarks</span>
+            <span id="preview-metrics" class="metrics-pill"></span>
+          </div>
+          <canvas id="landmark-preview" width="220" height="220"></canvas>
+        </aside>
+      </main>
+
+      <aside class="editor-panel">
+        <section class="smart-box">
+          <div class="smart-box-top">
+            <div>
+              <h2>Smart Customization</h2>
+              <p>Upload a front-facing portrait to map facial features to 3D sliders.</p>
+            </div>
+          </div>
+
+          <label id="drop-zone" class="drop-zone" for="photo-input">
+            <input type="file" id="photo-input" accept="image/png,image/jpeg,image/webp" hidden />
+            <span class="drop-title">Upload Portrait Photo</span>
+            <span class="drop-sub">Click or drag &amp; drop (JPG / PNG / WebP)</span>
+          </label>
+
+          <div id="cropper-box" class="cropper-box hidden">
+            <div class="crop-stage">
+              <canvas id="crop-canvas" width="220" height="220"></canvas>
+              <div class="crop-hint">Drag to pan • Scroll or slide to zoom</div>
+            </div>
+            <div class="crop-controls">
+              <label for="crop-zoom" class="crop-zoom-label">Zoom <span id="crop-zoom-val">1.0×</span></label>
+              <input type="range" id="crop-zoom" class="studio-range" min="1" max="5" step="0.05" value="1" />
+              <div class="solver-row">
+                <label for="solver-mode">Solver</label>
+                <select id="solver-mode" class="solver-select">
+                  <option value="local">Local (MediaPipe)</option>
+                  <option value="gpu">GPU Neural (:8000)</option>
+                </select>
+              </div>
+              <div class="crop-btn-row">
+                <button type="button" id="change-photo-btn" class="sec-btn">New Photo</button>
+                <button type="button" id="detect-apply-btn" class="primary-btn">Detect &amp; Apply</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="status-bar" class="status-bar" role="status" aria-live="polite">
+            Ready — upload a photo or sculpt manually below.
+          </div>
+        </section>
+
+        <nav class="tab-bar" role="tablist" aria-label="Feature groups" id="tab-bar"></nav>
+
+        <div class="sliders-scroll" id="sliders-container"></div>
+
+        <footer class="editor-footer">
+          <div class="preset-row">
+            <input
+              type="text"
+              id="preset-code-input"
+              class="preset-input"
+              placeholder="Face Preset Code (paste & Apply)"
+              aria-label="Face Preset Code"
+            />
+            <button type="button" id="copy-code-btn" class="sec-btn">Copy</button>
+            <button type="button" id="apply-code-btn" class="sec-btn">Apply</button>
+          </div>
+          <div class="action-row">
+            <button type="button" id="randomize-btn" class="sec-btn">Randomize</button>
+            <button type="button" id="reset-btn" class="sec-btn">Reset</button>
+            <button type="button" id="export-glb-btn" class="primary-btn">Export .GLB</button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  </body>
+</html>
