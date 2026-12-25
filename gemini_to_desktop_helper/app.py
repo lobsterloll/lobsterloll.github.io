@@ -402,7 +402,8 @@ class GlassAssistantWindow(ctk.CTk):
         self.audio_level = 0.0
         self.display_level = 0.0
         self.phase = 0.0
-        self.handsfree_active = False
+        self.voice_modes = ("manual", "wake", "auto")
+        self.voice_mode_idx = 0
         self.screen_modes = ("auto", "always", "off")
         self.screen_mode_idx = 0
 
@@ -523,8 +524,8 @@ class GlassAssistantWindow(ctk.CTk):
 
         self.wake_btn = ctk.CTkButton(
             header,
-            text="Wake",
-            width=48,
+            text="Mic: F8",
+            width=64,
             height=23,
             corner_radius=11,
             fg_color=self.SURFACE_HEX,
@@ -533,7 +534,7 @@ class GlassAssistantWindow(ctk.CTk):
             border_color=self.BORDER_HEX,
             text_color="#98989f",
             font=ctk.CTkFont(family=font_family, size=11),
-            command=self._toggle_handsfree,
+            command=self._cycle_voice_mode,
         )
         self.wake_btn.pack(side="right", padx=(0, 6))
 
@@ -674,7 +675,7 @@ class GlassAssistantWindow(ctk.CTk):
         self._set_status("idle", "Stopped · F8")
 
     def _on_close(self) -> None:
-        self.handsfree_active = False
+        self.voice_mode_idx = 0
         self._cancel_event.set()
         release_all_holds()
         self._stop_listen_event.set()
@@ -691,26 +692,39 @@ class GlassAssistantWindow(ctk.CTk):
     def _get_screen_mode(self) -> str:
         return self.screen_modes[self.screen_mode_idx]
 
-    def _toggle_handsfree(self) -> None:
-        self.handsfree_active = not self.handsfree_active
-        if self.handsfree_active:
-            self.wake_btn.configure(
-                fg_color="#e5e5ea",
-                hover_color="#ffffff",
-                text_color="#111216",
-                border_color="#e5e5ea",
-            )
+    def _get_voice_mode(self) -> str:
+        return self.voice_modes[self.voice_mode_idx]
+
+    def _idle_status_label(self) -> str:
+        mode = self._get_voice_mode()
+        if mode == "auto":
+            return "Auto · Listening"
+        if mode == "wake":
+            return 'Say "Assistant"…'
+        return "Ready · F8"
+
+    def _cycle_voice_mode(self) -> None:
+        was_handsfree = self._get_voice_mode() != "manual"
+        self.voice_mode_idx = (self.voice_mode_idx + 1) % len(self.voice_modes)
+        mode = self._get_voice_mode()
+        labels = {"manual": "Mic: F8", "wake": "Mic: Wake", "auto": "Mic: Auto"}
+        is_active = mode != "manual"
+
+        self.wake_btn.configure(
+            text=labels[mode],
+            fg_color="#e5e5ea" if is_active else self.SURFACE_HEX,
+            hover_color="#ffffff" if is_active else "#262932",
+            text_color="#111216" if is_active else "#98989f",
+            border_color="#e5e5ea" if is_active else self.BORDER_HEX,
+        )
+
+        if is_active and not was_handsfree:
             threading.Thread(target=self._handsfree_loop, daemon=True).start()
-        else:
-            self.wake_btn.configure(
-                fg_color=self.SURFACE_HEX,
-                hover_color="#262932",
-                text_color="#98989f",
-                border_color=self.BORDER_HEX,
-            )
+        elif not is_active:
             self._stop_listen_event.set()
-            if self.state_mode == "idle":
-                self._set_status("idle", "Ready · F8")
+
+        if self.state_mode == "idle":
+            self._set_status("idle", self._idle_status_label())
 
     def _render_conversation(
         self,
@@ -779,25 +793,40 @@ class GlassAssistantWindow(ctk.CTk):
         self.after(33, self._animate_capsule)
 
     def _handsfree_loop(self) -> None:
-        while self.handsfree_active:
+        was_speaking = False
+        while self._get_voice_mode() != "manual":
+            if self.speaker.is_speaking:
+                was_speaking = True
+                time.sleep(0.15)
+                continue
+            if was_speaking:
+                was_speaking = False
+                time.sleep(0.35)
+                continue
+
             if (
                 self._manual_listen_pending
                 or self.state_mode == "listening"
-                or self.speaker.is_speaking
                 or self._mic_lock.locked()
             ):
-                time.sleep(0.2)
+                time.sleep(0.15)
                 continue
 
             if self.state_mode == "idle" and not self._busy_lock.locked():
-                self.after(0, lambda: self._set_status("idle", 'Say "Assistant"…'))
+                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
 
             with self._mic_lock:
-                if self._manual_listen_pending or self.speaker.is_speaking:
+                if self._manual_listen_pending or self.speaker.is_speaking or self._get_voice_mode() == "manual":
                     continue
                 text = self._record_and_transcribe(max_wait_seconds=3.5, quiet_fail=True)
 
-            if not text or not self.handsfree_active or self._manual_listen_pending:
+            mode = self._get_voice_mode()
+            if not text or mode == "manual" or self._manual_listen_pending or self.speaker.is_speaking:
+                continue
+
+            if mode == "auto":
+                prev_goal, prev_plan = self._pause_for_interrupt()
+                self._handle_interrupted_or_new_input(text, prev_goal, prev_plan)
                 continue
 
             lowered = text.lower().strip()
@@ -833,8 +862,7 @@ class GlassAssistantWindow(ctk.CTk):
         self._active_goal = ""
         self._active_plan = ""
         self.after(0, lambda: self._render_conversation(user_text, "Stopped.", []))
-        idle_lbl = 'Say "Assistant"…' if self.handsfree_active else "Ready · F8"
-        self.after(0, lambda: self._set_status("idle", idle_lbl))
+        self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
 
     def _handle_interrupted_or_new_input(
         self,
@@ -976,8 +1004,7 @@ class GlassAssistantWindow(ctk.CTk):
                     ),
                 )
             else:
-                idle_lbl = 'Say "Assistant"…' if self.handsfree_active else "Ready · F8"
-                self.after(0, lambda: self._set_status("idle", idle_lbl))
+                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
             return
 
         if _is_stop_command(user_text):
@@ -1048,8 +1075,7 @@ class GlassAssistantWindow(ctk.CTk):
                     focus_hwnd(self._last_external_hwnd)
                 logs = run_actions(inst_actions, cancel_event=self._cancel_event)
                 self.after(0, lambda: self._render_conversation(user_text, inst_reply, logs))
-                idle_msg = 'Say "Assistant"…' if self.handsfree_active else "Ready · F8"
-                self.after(0, lambda: self._set_status("idle", idle_msg))
+                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
                 return
 
         all_action_logs: list[str] = []
@@ -1179,14 +1205,12 @@ class GlassAssistantWindow(ctk.CTk):
 
             self.speaker.speak(reply, on_level=_set_lvl)
             if not self._interrupt_active and self.state_mode == "speaking":
-                idle_msg = 'Say "Assistant"…' if self.handsfree_active else "Ready · F8"
-                self.after(0, lambda: self._set_status("idle", idle_msg))
+                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
 
         if not self._cancel_event.is_set():
             threading.Thread(target=_speak_async, daemon=True).start()
         elif not self._interrupt_active and self.state_mode != "listening":
-            idle_msg = 'Say "Assistant"…' if self.handsfree_active else "Ready · F8"
-            self.after(0, lambda: self._set_status("idle", idle_msg))
+            self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
 
 
 def main() -> None:

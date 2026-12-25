@@ -31,7 +31,10 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
 - Talk: Click the glowing glass pill (or press F8 from anywhere) and speak.
   It automatically stops recording ~0.7s after you finish speaking.
 - Type: Type any command into "Ask anything..." and press Enter.
-- Hands-free: Click "Wake" to listen for "Hey Siri", "Assistant", or "Jarvis".
+- Mic modes (top bar):
+  * Mic: F8 (default) — tap the glass pill or press F8 to talk.
+  * Mic: Wake — hands-free wake word ("Hey Siri", "Assistant", or "Jarvis").
+  * Mic: Auto — always listening; just talk anytime without pressing F8.
 - Vision modes (top bar):
   * Vision: Auto (default) — takes a screenshot only when clicking/looking.
   * Vision: On — sees your screen on every message.
