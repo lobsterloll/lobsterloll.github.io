@@ -11,13 +11,14 @@ import time
 from pathlib import Path
 import tkinter as tk
 
+import cv2
 import edge_tts
 import mss
 import numpy as np
 import pystray
 import sounddevice as sd
 import speech_recognition as sr
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 from actions import (
     KNOWN_FOLDERS,
@@ -100,13 +101,83 @@ def _is_stop_command(text: str) -> bool:
     return cleaned in STOP_PHRASES
 
 
-def _should_continue_conversation(reply: str, actions: list[dict], expect_reply: bool) -> bool:
+_END_CONVERSATION_PHRASES = (
+    "turn back into a dot",
+    "back into a dot",
+    "done with you",
+    "that's all",
+    "thats all",
+    "you can go now",
+    "bye",
+    "goodbye",
+    "good bye",
+    "see you",
+    "nevermind",
+    "never mind",
+    "stop listening",
+)
+
+
+def _should_continue_conversation(
+    reply: str,
+    actions: list[dict],
+    expect_reply: bool,
+    user_text: str = "",
+    end_conversation: bool = False,
+) -> bool:
+    if end_conversation:
+        return False
+    lowered_user = " ".join(user_text.strip().lower().strip(".,!?-").split())
+    if lowered_user and any(p in lowered_user for p in _END_CONVERSATION_PHRASES):
+        return False
     if expect_reply or reply.rstrip().endswith("?"):
         return True
     # Conversational replies with no desktop actions stay open for follow-ups
     if not actions and reply.strip().lower() not in ("stopped.", "done."):
         return True
     return False
+
+
+_CAMERA_ON_PHRASES = (
+    "camera on",
+    "turn on camera",
+    "turn on the camera",
+    "turn camera on",
+    "start camera",
+    "open camera",
+    "look at me",
+    "watch me",
+    "see me",
+    "use camera",
+    "webcam on",
+)
+_CAMERA_OFF_PHRASES = (
+    "camera off",
+    "turn off camera",
+    "turn off the camera",
+    "turn camera off",
+    "stop camera",
+    "close camera",
+    "stop looking",
+    "stop watching",
+    "webcam off",
+)
+
+
+def _match_camera_command(text: str) -> str | None:
+    raw = text.strip()
+    cleaned = " ".join(raw.lower().strip(".,!?-").split())
+    if "?" in raw or cleaned.startswith(("is ", "are ", "do ", "does ", "did ", "was ")):
+        return None
+    if any(p in cleaned for p in _CAMERA_OFF_PHRASES):
+        return "off"
+    if "camera" in cleaned and any(w in cleaned for w in ("stop", "off", "close", "disable", "hide")):
+        return "off"
+    if any(p in cleaned for p in _CAMERA_ON_PHRASES):
+        return "on"
+    if "camera" in cleaned and any(w in cleaned for w in ("use", "open", "start", "on", "enable", "show")):
+        return "on"
+    return None
 
 
 def _match_instant_command(text: str) -> tuple[str, list[dict]] | None:
@@ -507,6 +578,14 @@ class GoldenOverlayApp(tk.Tk):
         self._anim_t = 0.0
         self._was_active = False
 
+        self.camera_active = False
+        self._cam_cap = None
+        self._cam_frame_bgr = None
+        self._cam_lock = threading.Lock()
+        self._cam_photo = None
+        self._cam_preview_w = 220
+        self._cam_preview_h = 165
+
         self._setup_overlay()
         self._build_canvas()
         self._start_tray()
@@ -584,6 +663,55 @@ class GoldenOverlayApp(tk.Tk):
             font=("Segoe UI", 11, "bold"),
             width=480,
             state="hidden",
+        )
+
+        # Small golden-framed camera preview + privacy indicator in bottom-right (hidden while camera is OFF)
+        px = max(24, self.screen_w - self._cam_preview_w - 28)
+        py = max(24, self.screen_h - self._cam_preview_h - 58)
+        self._cam_outer_border = self.canvas.create_rectangle(
+            px - 3, py - 3, px + self._cam_preview_w + 3, py + self._cam_preview_h + 3,
+            fill="#14110b",
+            outline="#ffd966",
+            width=3,
+            state="hidden",
+        )
+        self._cam_image_item = self.canvas.create_image(
+            px, py, anchor="nw", state="hidden"
+        )
+        self._cam_inner_border = self.canvas.create_rectangle(
+            px, py, px + self._cam_preview_w, py + self._cam_preview_h,
+            outline="#fff2b2",
+            width=1,
+            state="hidden",
+        )
+        self._cam_badge_bg = self.canvas.create_rectangle(
+            px + 8, py + 8, px + 118, py + 27,
+            fill="#16120b",
+            outline="#ffd966",
+            width=1,
+            state="hidden",
+        )
+        self._cam_badge_dot = self.canvas.create_oval(
+            px + 14, py + 13, px + 22, py + 21,
+            fill="#ffe680",
+            outline="",
+            state="hidden",
+        )
+        self._cam_badge_text = self.canvas.create_text(
+            px + 28, py + 17,
+            anchor="w",
+            text="CAM WATCHING",
+            fill="#ffd966",
+            font=("Segoe UI", 8, "bold"),
+            state="hidden",
+        )
+        self._cam_items = (
+            self._cam_outer_border,
+            self._cam_image_item,
+            self._cam_inner_border,
+            self._cam_badge_bg,
+            self._cam_badge_dot,
+            self._cam_badge_text,
         )
 
     def _start_tray(self) -> None:
@@ -854,11 +982,105 @@ class GoldenOverlayApp(tk.Tk):
         self.state_mode = "idle"
         self._show_toast("Stopped", "Cancelled current task.")
 
+    def _start_camera(self) -> bool:
+        with self._cam_lock:
+            if self.camera_active and self._cam_cap is not None and self._cam_cap.isOpened():
+                self._ui(self._show_camera_preview)
+                return True
+            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(0)
+            if not cap.isOpened():
+                cap.release()
+                return False
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                return False
+            self._cam_cap = cap
+            self._cam_frame_bgr = frame
+            self.camera_active = True
+
+        threading.Thread(target=self._camera_reader_loop, daemon=True).start()
+        self._ui(self._show_camera_preview)
+        return True
+
+    def _camera_reader_loop(self) -> None:
+        while self.camera_active:
+            cap = self._cam_cap
+            if cap is None:
+                break
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                with self._cam_lock:
+                    self._cam_frame_bgr = frame
+            time.sleep(0.04)
+
+    def _stop_camera(self) -> None:
+        with self._cam_lock:
+            self.camera_active = False
+            cap = self._cam_cap
+            self._cam_cap = None
+            self._cam_frame_bgr = None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+        self._ui(self._hide_camera_preview)
+
+    def _capture_camera_frame(self, dest_path: Path) -> bool:
+        with self._cam_lock:
+            if not self.camera_active or self._cam_frame_bgr is None:
+                return False
+            frame = self._cam_frame_bgr.copy()
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        max_w = 1024
+        if img.width > max_w:
+            new_h = int(img.height * (max_w / img.width))
+            img = img.resize((max_w, new_h), Image.Resampling.BILINEAR)
+        img.save(dest_path, format="JPEG", quality=85)
+        return True
+
+    def _show_camera_preview(self) -> None:
+        for item in self._cam_items:
+            self.canvas.itemconfigure(item, state="normal")
+            self.canvas.tag_raise(item)
+        self._update_camera_preview()
+
+    def _hide_camera_preview(self) -> None:
+        for item in self._cam_items:
+            self.canvas.itemconfigure(item, state="hidden")
+        self._cam_photo = None
+
+    def _update_camera_preview(self) -> None:
+        if not self.camera_active:
+            return
+        with self._cam_lock:
+            frame = None if self._cam_frame_bgr is None else self._cam_frame_bgr.copy()
+        if frame is not None:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img = Image.fromarray(rgb).resize(
+                (self._cam_preview_w, self._cam_preview_h), Image.Resampling.BILINEAR
+            )
+            self._cam_photo = ImageTk.PhotoImage(img)
+            self.canvas.itemconfigure(self._cam_image_item, image=self._cam_photo)
+
+        pulse = 0.5 + 0.5 * math.sin(self.phase * 1.4)
+        dot_col = _lerp_hex((168, 122, 20), (255, 240, 145), pulse)
+        self.canvas.itemconfigure(self._cam_badge_dot, fill=dot_col)
+        self.after(60, self._update_camera_preview)
+
     def _on_close(self) -> None:
         self.voice_mode_idx = 0
         self._cancel_event.set()
         release_all_holds()
         self._stop_listen_event.set()
+        self._stop_camera()
         self.speaker.stop()
         self.brain.close()
         if self._tray_icon is not None:
@@ -1124,6 +1346,21 @@ class GoldenOverlayApp(tk.Tk):
         self._active_plan = prev_plan
 
         if not prev_goal:
+            cleaned_user = " ".join(user_text.strip().lower().strip(".,!?-").split())
+            if cleaned_user in _CAMERA_ON_PHRASES:
+                ok = self._start_camera()
+                msg = (
+                    "Camera is on. Show me what you'd like me to look at."
+                    if ok
+                    else "I couldn't open the camera."
+                )
+                self._speak_reply(user_text, msg, [], expect_reply=ok, user_text=user_text)
+                return
+            if cleaned_user in _CAMERA_OFF_PHRASES:
+                self._stop_camera()
+                self._speak_reply(user_text, "Camera is off.", [], expect_reply=False, end_conversation=True, user_text=user_text)
+                return
+
             instant = _match_instant_command(user_text)
             if instant is not None:
                 inst_reply, inst_actions = instant
@@ -1140,6 +1377,7 @@ class GoldenOverlayApp(tk.Tk):
         active_plan = prev_plan
         reply = "Done."
         expect_reply = False
+        end_conversation = False
 
         try:
             for step_idx in range(1, MAX_AGENT_STEPS + 1):
@@ -1152,6 +1390,7 @@ class GoldenOverlayApp(tk.Tk):
                 self.state_mode = "thinking"
 
                 screen_mode = self._get_screen_mode()
+                cam_saver = self._capture_camera_frame if self.camera_active else None
                 if step_idx == 1:
                     result = self.brain.ask(
                         user_text,
@@ -1160,6 +1399,7 @@ class GoldenOverlayApp(tk.Tk):
                         prev_goal=prev_goal,
                         prev_plan=prev_plan,
                         force_screen=False,
+                        camera_frame_saver=cam_saver,
                     )
                     running_goal = result.get("effective_goal") or running_goal
                     self._active_goal = running_goal
@@ -1171,6 +1411,7 @@ class GoldenOverlayApp(tk.Tk):
                         last_step_summary=last_step_summary,
                         active_plan=active_plan,
                         force_screen=(screen_mode != "off"),
+                        camera_frame_saver=cam_saver,
                     )
 
                 reply = result["reply"]
@@ -1178,6 +1419,17 @@ class GoldenOverlayApp(tk.Tk):
                 if actions:
                     last_actions = actions
                 expect_reply = bool(result.get("expect_reply", False))
+                end_conversation = bool(result.get("end_conversation", False))
+                if result.get("camera_off"):
+                    self._stop_camera()
+                elif result.get("camera_on"):
+                    self._start_camera()
+                elif step_idx == 1:
+                    backup_cam = _match_camera_command(user_text)
+                    if backup_cam == "off":
+                        self._stop_camera()
+                    elif backup_cam == "on":
+                        self._start_camera()
                 active_plan = result.get("goal_plan", "") or active_plan
                 self._active_plan = active_plan
                 is_done = result.get("done", True)
@@ -1235,6 +1487,24 @@ class GoldenOverlayApp(tk.Tk):
             self.state_mode = "idle"
             return
 
+        self._speak_reply(
+            running_goal,
+            reply,
+            last_actions,
+            expect_reply,
+            end_conversation=end_conversation,
+            user_text=user_text,
+        )
+
+    def _speak_reply(
+        self,
+        running_goal: str,
+        reply: str,
+        last_actions: list[dict],
+        expect_reply: bool,
+        end_conversation: bool = False,
+        user_text: str = "",
+    ) -> None:
         words = reply.split()
         first_chunk = words[0] if words else reply
         self._ui(lambda g=running_goal, b=first_chunk: self._show_toast(g, b, duration_ms=0))
@@ -1263,12 +1533,19 @@ class GoldenOverlayApp(tk.Tk):
             if self._interrupt_active or self._cancel_event.is_set():
                 return
 
-            if _should_continue_conversation(reply, last_actions, expect_reply):
+            if _should_continue_conversation(
+                reply,
+                last_actions,
+                expect_reply,
+                user_text=user_text,
+                end_conversation=end_conversation,
+            ):
                 self.state_mode = "listening"
                 time.sleep(0.25)
                 if not self._interrupt_active and not self._cancel_event.is_set():
                     self._active_listen_and_handle(follow_up=True)
             elif self.state_mode == "speaking":
+                self.vision_active = False
                 self.state_mode = "idle"
 
         if not self._cancel_event.is_set():

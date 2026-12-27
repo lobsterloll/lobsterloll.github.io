@@ -179,8 +179,29 @@ RESPONSE_SCHEMA = {
             "type": "boolean",
             "description": "True if your reply asks the user a question or naturally invites a spoken follow-up; False if the task/answer is completely finished and no reply is needed.",
         },
+        "camera_on": {
+            "type": "boolean",
+            "description": "True ONLY if the user is asking to turn on, open, start, or use the camera/webcam or look at them/something. False for status questions like 'is my camera on?'.",
+        },
+        "camera_off": {
+            "type": "boolean",
+            "description": "True ONLY if the user is asking to turn off, stop using, or close the camera/webcam or stop looking. False for status questions like 'is my camera on?'.",
+        },
+        "end_conversation": {
+            "type": "boolean",
+            "description": "True if the user is ending the conversation or dismissing you (e.g. 'turn back into a dot', 'im done with you for now', 'thats all thanks', 'you can go now', 'bye').",
+        },
     },
-    "required": ["reply", "actions", "goal_plan", "done", "expect_reply"],
+    "required": [
+        "reply",
+        "actions",
+        "goal_plan",
+        "done",
+        "expect_reply",
+        "camera_on",
+        "camera_off",
+        "end_conversation",
+    ],
 }
 
 SYSTEM_PROMPT = """You are a friendly, fast desktop voice assistant on Windows.
@@ -208,7 +229,11 @@ GOAL MEMORY & MULTI-STAGE TASKS (CRITICAL):
   * When chopping a tree: in ONE turn, break the whole trunk without pausing between logs (e.g. hold left-click 3.5s, tilt camera pitch +26° and hold left-click 3.5s, tilt pitch +24° and hold left-click 3.5s, then tilt pitch -50° back level).
   * When mining multiple stone/ore blocks (e.g. 3 cobblestone for a stone pickaxe): in ONE turn, chain breaking 3 blocks in a row (hold left-click 2.2s, step forward 'w' 0.4s, hold left-click 2.2s, step forward 'w' 0.4s, hold left-click 2.2s) instead of stopping after 1 block!
   * On an open menu/inventory where multiple slots or recipe buttons are visible on the SAME screenshot, emit ALL clicks for that screen in ONE turn.
-  * In 3D games when a target is visible, chain aiming ('camera'), walking the full distance ('keys' hold_seconds=3..7), and mining/interacting ('click') together in ONE turn."""
+  * In 3D games when a target is visible, chain aiming ('camera'), walking the full distance ('keys' hold_seconds=3..7), and mining/interacting ('click') together in ONE turn.
+
+CAMERA & CONVERSATION INTENTS:
+- Set "camera_on": true ONLY when the user asks to turn on/open/use the camera or look at them/something; set "camera_off": true ONLY when they ask to stop using/close/turn off the camera or stop looking. For status questions like "is my camera on?", answer using the camera status in the prompt and keep both false.
+- Set "end_conversation": true (and "expect_reply": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "I'm done with you for now", "that's all thanks", "you can go now", "bye")."""
 
 
 def find_agy_executable() -> str:
@@ -312,6 +337,7 @@ class AntigravityBrain:
         self._turn_count = 0
         self._shot_counter = 0
         self._last_screen_file: Path | None = None
+        self._last_cam_file: Path | None = None
 
         self.unfinished_goal: str = ""
         self.unfinished_plan: str = ""
@@ -473,6 +499,17 @@ class AntigravityBrain:
         self._last_screen_file = path
         return path
 
+    def _next_cam_path(self) -> Path:
+        if self._last_cam_file is not None and self._last_cam_file.exists():
+            try:
+                self._last_cam_file.unlink()
+            except OSError:
+                pass
+        self._shot_counter += 1
+        path = self.runtime_dir / f"cam_{self._shot_counter}.jpg"
+        self._last_cam_file = path
+        return path
+
     def ask(
         self,
         user_text: str,
@@ -484,6 +521,7 @@ class AntigravityBrain:
         prev_goal: str = "",
         prev_plan: str = "",
         force_screen: bool = False,
+        camera_frame_saver: Callable[[Path], bool] | None = None,
     ) -> dict:
         combined_check_text = f"{prev_goal} {user_text}".strip()
         attach_screen = force_screen or needs_screenshot(combined_check_text, screen_mode)
@@ -492,6 +530,19 @@ class AntigravityBrain:
             shot_path = capture_screenshot(self._next_screen_path(), before_capture, after_capture)
             screen_note = f"\nCurrent live screen: @{shot_path.name}"
 
+        cam_note = "\nCamera status: OFF"
+        if camera_frame_saver is not None:
+            cam_path = self._next_cam_path()
+            if camera_frame_saver(cam_path):
+                cam_note = (
+                    f"\nCamera status: ON (live webcam image: @{cam_path.name})"
+                    f"\nRead @{cam_path.name} carefully if the user is showing a paper, homework, object, or asking about what the camera sees."
+                )
+            else:
+                cam_note = "\nCamera status: ON"
+
+        media_note = f"{screen_note}{cam_note}"
+
         now_str = datetime.now().strftime("%I:%M %p")
         effective_goal = user_text
         if last_step_summary:
@@ -499,7 +550,7 @@ class AntigravityBrain:
                 f"ACTIVE FINAL GOAL (DO NOT STOP AT INTERMEDIATE ITEMS): {user_text}\n"
                 f"Previous goal plan: {active_plan or 'In progress'}\n"
                 f"Last executed step: {last_step_summary}"
-                f"{screen_note}\n"
+                f"{media_note}\n"
                 f"Inspect the live screen, update goal_plan, and emit the next batched actions. "
                 f"Set done=true ONLY if '{user_text}' itself is completely finished."
             )
@@ -510,7 +561,7 @@ class AntigravityBrain:
                 f"Previous active command: {prev_goal}\n"
                 f"Progress before interruption: {prev_plan or 'In progress'}\n"
                 f"New user message: {user_text}"
-                f"{screen_note}\n"
+                f"{media_note}\n"
                 "INSTRUCTIONS:\n"
                 "- If the user wants to stop/cancel, return empty actions, empty goal_plan, done=true, and confirm you stopped.\n"
                 "- If the user is adding to, modifying, or continuing the previous command, DO NOT FORGET the previous command — merge both into goal_plan and continue executing from the current screen.\n"
@@ -526,7 +577,7 @@ class AntigravityBrain:
             prompt = (
                 f"[{now_str}] {resume_hint}"
                 f"User request / FINAL GOAL: {user_text}"
-                f"{screen_note}"
+                f"{media_note}"
             )
 
         with self._session_lock:
@@ -565,5 +616,8 @@ class AntigravityBrain:
             "effective_goal": effective_goal,
             "done": done,
             "expect_reply": expect_reply,
+            "camera_on": bool(payload.get("camera_on", False)),
+            "camera_off": bool(payload.get("camera_off", False)),
+            "end_conversation": bool(payload.get("end_conversation", False)),
             "used_screen": attach_screen,
         }

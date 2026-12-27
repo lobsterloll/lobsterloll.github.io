@@ -2,6 +2,7 @@ customtkinter
 edge-tts
 mss
 numpy
+opencv-python-headless
 pillow
 psutil
 pyautogui

@@ -40,8 +40,13 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
   after speaking finishes.
 - Natural conversation flow: After the AI asks a question or expects a
   reply, it keeps listening automatically for your next turn without
-  needing F8 again. Say "stop", "thanks", or "bye", stay silent, or
-  press F8 / Esc to end and play the reverse unwrap animation.
+  needing F8 again. Say "stop", "thanks", "bye", "turn back into a dot",
+  or "you can go now", stay silent, or press F8 / Esc to end and unwrap.
+- Camera vision (OFF by default): Say "look at me" or "camera on" to open
+  a small golden-framed webcam preview with a pulsing "CAM WATCHING"
+  privacy badge. Hold up homework or a paper and ask a question for it
+  to read and answer by voice. Say "camera off" or "stop using my camera"
+  anytime to turn it off.
 - System tray menu: Right-click the tray icon to switch Mic mode
   (F8 / Wake / Auto), Vision mode (Auto / On / Off), or Exit.
   * Mic: F8 (default) — press F8 to start/stop.
