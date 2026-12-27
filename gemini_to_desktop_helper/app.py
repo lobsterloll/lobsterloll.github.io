@@ -164,6 +164,32 @@ _CAMERA_OFF_PHRASES = (
 )
 
 
+_CAMERA_VIEW_PHRASES = (
+    "what am i doing",
+    "what am i looking at",
+    "what am i pointing at",
+    "what do you see",
+    "what can you see",
+    "what am i holding",
+    "what am i wearing",
+    "whats around me",
+    "what's around me",
+    "what is around me",
+    "describe what you see",
+)
+
+
+def _needs_camera_view(text: str) -> bool:
+    cleaned = " ".join(text.strip().lower().strip(".,!?-").split())
+    return any(p in cleaned for p in _CAMERA_VIEW_PHRASES)
+
+
+def _is_visual_question(text: str) -> bool:
+    raw = text.strip()
+    cleaned = " ".join(raw.lower().strip(".,!?-").split())
+    return "?" in raw or cleaned.startswith(("what", "who", "where", "how", "describe", "tell me what"))
+
+
 def _match_camera_command(text: str) -> str | None:
     raw = text.strip()
     cleaned = " ".join(raw.lower().strip(".,!?-").split())
@@ -713,6 +739,13 @@ class GoldenOverlayApp(tk.Tk):
             self._cam_badge_dot,
             self._cam_badge_text,
         )
+        self._cam_point_ring = self.canvas.create_oval(
+            0, 0, 0, 0, outline="#ffd966", width=2, state="hidden"
+        )
+        self._cam_point_dot = self.canvas.create_oval(
+            0, 0, 0, 0, fill="#fff6c7", outline="", state="hidden"
+        )
+        self._cam_point_items = (self._cam_point_ring, self._cam_point_dot)
 
     def _start_tray(self) -> None:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -891,11 +924,15 @@ class GoldenOverlayApp(tk.Tk):
             elif self._anim_mode in ("dot_fade_in", "unwrap_out"):
                 self._anim_mode = "wrap_in"
         elif not is_active and self._was_active:
+            if self.camera_active:
+                self._stop_camera()
             if self._anim_mode == "dot_fade_out":
                 self._anim_mode = "dot_fade_in"
             else:
                 self._anim_mode = "unwrap_out"
                 self._anim_t = max(0.0, self._anim_t)
+        if not is_active and self.camera_active:
+            self._stop_camera()
         self._was_active = is_active
 
         if self._anim_mode == "dot_fade_out":
@@ -1053,9 +1090,30 @@ class GoldenOverlayApp(tk.Tk):
         self._update_camera_preview()
 
     def _hide_camera_preview(self) -> None:
-        for item in self._cam_items:
+        for item in self._cam_items + self._cam_point_items:
             self.canvas.itemconfigure(item, state="hidden")
         self._cam_photo = None
+
+    def _set_camera_point_marker(self, x_1000: int, y_1000: int) -> None:
+        if (
+            not self.camera_active
+            or x_1000 < 0
+            or y_1000 < 0
+            or x_1000 > 1000
+            or y_1000 > 1000
+        ):
+            for item in self._cam_point_items:
+                self.canvas.itemconfigure(item, state="hidden")
+            return
+        px = max(24, self.screen_w - self._cam_preview_w - 28)
+        py = max(24, self.screen_h - self._cam_preview_h - 58)
+        mx = px + (x_1000 / 1000.0) * self._cam_preview_w
+        my = py + (y_1000 / 1000.0) * self._cam_preview_h
+        self.canvas.coords(self._cam_point_ring, mx - 8, my - 8, mx + 8, my + 8)
+        self.canvas.coords(self._cam_point_dot, mx - 3, my - 3, mx + 3, my + 3)
+        for item in self._cam_point_items:
+            self.canvas.itemconfigure(item, state="normal")
+            self.canvas.tag_raise(item)
 
     def _update_camera_preview(self) -> None:
         if not self.camera_active:
@@ -1390,6 +1448,8 @@ class GoldenOverlayApp(tk.Tk):
                 self.state_mode = "thinking"
 
                 screen_mode = self._get_screen_mode()
+                if step_idx == 1 and not self.camera_active and not prev_goal and _needs_camera_view(user_text):
+                    self._start_camera()
                 cam_saver = self._capture_camera_frame if self.camera_active else None
                 if step_idx == 1:
                     result = self.brain.ask(
@@ -1401,6 +1461,17 @@ class GoldenOverlayApp(tk.Tk):
                         force_screen=False,
                         camera_frame_saver=cam_saver,
                     )
+                    if cam_saver is None and result.get("camera_on") and _is_visual_question(user_text):
+                        if self._start_camera():
+                            result = self.brain.ask(
+                                user_text,
+                                screen_mode=screen_mode,
+                                before_capture=self._on_screen_capture_start,
+                                prev_goal=prev_goal,
+                                prev_plan=prev_plan,
+                                force_screen=False,
+                                camera_frame_saver=self._capture_camera_frame,
+                            )
                     running_goal = result.get("effective_goal") or running_goal
                     self._active_goal = running_goal
                 else:
@@ -1420,6 +1491,10 @@ class GoldenOverlayApp(tk.Tk):
                     last_actions = actions
                 expect_reply = bool(result.get("expect_reply", False))
                 end_conversation = bool(result.get("end_conversation", False))
+                if self.camera_active:
+                    px_1000 = int(result.get("point_x_1000", -1))
+                    py_1000 = int(result.get("point_y_1000", -1))
+                    self._ui(lambda x=px_1000, y=py_1000: self._set_camera_point_marker(x, y))
                 if result.get("camera_off"):
                     self._stop_camera()
                 elif result.get("camera_on"):

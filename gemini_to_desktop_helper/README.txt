@@ -44,9 +44,11 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
   or "you can go now", stay silent, or press F8 / Esc to end and unwrap.
 - Camera vision (OFF by default): Say "look at me" or "camera on" to open
   a small golden-framed webcam preview with a pulsing "CAM WATCHING"
-  privacy badge. Hold up homework or a paper and ask a question for it
-  to read and answer by voice. Say "camera off" or "stop using my camera"
-  anytime to turn it off.
+  privacy badge. Show homework/papers, ask "what am I doing?" / "what do
+  you see?", or point at something and ask "what am I pointing at?" (a
+  golden marker shows where it thinks you're pointing). Say "camera off"
+  anytime — or end the conversation — and the camera auto-disables when
+  returning to the idle orb.
 - System tray menu: Right-click the tray icon to switch Mic mode
   (F8 / Wake / Auto), Vision mode (Auto / On / Off), or Exit.
   * Mic: F8 (default) — press F8 to start/stop.

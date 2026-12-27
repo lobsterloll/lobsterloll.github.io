@@ -191,6 +191,14 @@ RESPONSE_SCHEMA = {
             "type": "boolean",
             "description": "True if the user is ending the conversation or dismissing you (e.g. 'turn back into a dot', 'im done with you for now', 'thats all thanks', 'you can go now', 'bye').",
         },
+        "point_x_1000": {
+            "type": "integer",
+            "description": "When the user is pointing in the camera image, horizontal 0..1000 coordinate of the pointed-at target on the camera image; -1 otherwise.",
+        },
+        "point_y_1000": {
+            "type": "integer",
+            "description": "When the user is pointing in the camera image, vertical 0..1000 coordinate of the pointed-at target on the camera image; -1 otherwise.",
+        },
     },
     "required": [
         "reply",
@@ -201,6 +209,8 @@ RESPONSE_SCHEMA = {
         "camera_on",
         "camera_off",
         "end_conversation",
+        "point_x_1000",
+        "point_y_1000",
     ],
 }
 
@@ -232,7 +242,8 @@ GOAL MEMORY & MULTI-STAGE TASKS (CRITICAL):
   * In 3D games when a target is visible, chain aiming ('camera'), walking the full distance ('keys' hold_seconds=3..7), and mining/interacting ('click') together in ONE turn.
 
 CAMERA & CONVERSATION INTENTS:
-- Set "camera_on": true ONLY when the user asks to turn on/open/use the camera or look at them/something; set "camera_off": true ONLY when they ask to stop using/close/turn off the camera or stop looking. For status questions like "is my camera on?", answer using the camera status in the prompt and keep both false.
+- Set "camera_on": true ONLY when the user asks to turn on/open/use the camera, look at them/something, or asks a camera-view question while Camera status is OFF (e.g. "what am I doing?", "what am I looking at?", "what do you see?", "what am I pointing at?"). Set "camera_off": true ONLY when they ask to stop using/close/turn off the camera or stop looking. For status questions like "is my camera on?", answer using the camera status in the prompt and keep both false.
+- POINTING IN CAMERA: When a live webcam image is attached and the user asks "what is this", "what am I pointing at", "help me with this", or points with a finger/hand, trace the line from their pointing finger/hand to the specific object, paper item, or thing at the end of that line and answer ONLY about THAT pointed-at thing (not the whole scene). Set "point_x_1000" and "point_y_1000" (0..1000 on the webcam image) to that pointed-at target; if unsure, say what you think it is, set "expect_reply": true, and ask them to confirm. Otherwise set both to -1.
 - Set "end_conversation": true (and "expect_reply": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "I'm done with you for now", "that's all thanks", "you can go now", "bye")."""
 
 
@@ -536,7 +547,7 @@ class AntigravityBrain:
             if camera_frame_saver(cam_path):
                 cam_note = (
                     f"\nCamera status: ON (live webcam image: @{cam_path.name})"
-                    f"\nRead @{cam_path.name} carefully if the user is showing a paper, homework, object, or asking about what the camera sees."
+                    f"\nRead @{cam_path.name} carefully if the user is showing a paper/homework/object, pointing at something (trace their pointing finger/hand to the target at the end of that line and focus on THAT item), or asking what they are doing, holding, wearing, looking at, or what you see around them — describe naturally and briefly."
                 )
             else:
                 cam_note = "\nCamera status: ON"
@@ -609,6 +620,12 @@ class AntigravityBrain:
             self.unfinished_goal = effective_goal
             self.unfinished_plan = goal_plan
 
+        try:
+            px_1000 = int(payload.get("point_x_1000", -1))
+            py_1000 = int(payload.get("point_y_1000", -1))
+        except (TypeError, ValueError):
+            px_1000, py_1000 = -1, -1
+
         return {
             "reply": reply,
             "actions": actions,
@@ -619,5 +636,7 @@ class AntigravityBrain:
             "camera_on": bool(payload.get("camera_on", False)),
             "camera_off": bool(payload.get("camera_off", False)),
             "end_conversation": bool(payload.get("end_conversation", False)),
+            "point_x_1000": px_1000,
+            "point_y_1000": py_1000,
             "used_screen": attach_screen,
         }
