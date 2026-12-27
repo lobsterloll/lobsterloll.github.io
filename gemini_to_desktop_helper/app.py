@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import ctypes.wintypes as wintypes
 import math
+import queue
 import subprocess
 import sys
 import tempfile
@@ -10,12 +11,13 @@ import time
 from pathlib import Path
 import tkinter as tk
 
-import customtkinter as ctk
 import edge_tts
+import mss
 import numpy as np
+import pystray
 import sounddevice as sd
 import speech_recognition as sr
-from PIL import Image, ImageDraw, ImageFilter, ImageTk
+from PIL import Image, ImageDraw
 
 from actions import (
     KNOWN_FOLDERS,
@@ -32,7 +34,12 @@ VOICE_NAME = "en-US-AvaNeural"
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 1600  # 0.1s per chunk
 VK_F8 = 0x77
+VK_ESCAPE = 0x1B
 MAX_AGENT_STEPS = 30
+TOAST_DURATION_MS = 4000
+TRANSPARENT_KEY = "#010101"
+WINDOW_TITLE = "Glass Assistant"
+
 WAKE_WORDS = ("hey assistant", "assistant", "computer", "hey siri", "siri", "jarvis")
 STOP_PHRASES = {
     "stop",
@@ -47,6 +54,18 @@ STOP_PHRASES = {
     "never mind",
     "nevermind",
     "enough",
+    "thanks",
+    "thank you",
+    "bye",
+    "goodbye",
+    "that's all",
+    "thats all",
+    "no thanks",
+    "all good",
+    "i'm good",
+    "im good",
+    "nope",
+    "done",
 }
 
 INSTANT_COMMANDS: dict[str, tuple[str, list[dict]]] = {
@@ -54,9 +73,9 @@ INSTANT_COMMANDS: dict[str, tuple[str, list[dict]]] = {
     "walk forward": ("Walking forward.", [{"type": "hold_start", "keys": "w"}]),
     "keep walking": ("Walking forward.", [{"type": "hold_start", "keys": "w"}]),
     "go forward": ("Walking forward.", [{"type": "hold_start", "keys": "w"}]),
-    "sprint": ("Sprinting.", [{"type": "hold_start", "keys": "ctrl+w"}]),
-    "run": ("Sprinting.", [{"type": "hold_start", "keys": "ctrl+w"}]),
-    "keep running": ("Sprinting.", [{"type": "hold_start", "keys": "ctrl+w"}]),
+    "sprint": ("Sprinting.", [{"type": "hold_start", "keys": "t+w"}]),
+    "run": ("Sprinting.", [{"type": "hold_start", "keys": "t+w"}]),
+    "keep running": ("Sprinting.", [{"type": "hold_start", "keys": "t+w"}]),
     "walk back": ("Walking back.", [{"type": "hold_start", "keys": "s"}]),
     "back up": ("Walking back.", [{"type": "hold_start", "keys": "s"}]),
     "jump": ("Jumping.", [{"type": "keys", "keys": "space", "hold_seconds": 0.15}]),
@@ -81,12 +100,20 @@ def _is_stop_command(text: str) -> bool:
     return cleaned in STOP_PHRASES
 
 
+def _should_continue_conversation(reply: str, actions: list[dict], expect_reply: bool) -> bool:
+    if expect_reply or reply.rstrip().endswith("?"):
+        return True
+    # Conversational replies with no desktop actions stay open for follow-ups
+    if not actions and reply.strip().lower() not in ("stopped.", "done."):
+        return True
+    return False
+
+
 def _match_instant_command(text: str) -> tuple[str, list[dict]] | None:
     cleaned = " ".join(text.strip().lower().strip(".,!?-").split())
     if cleaned in INSTANT_COMMANDS:
         return INSTANT_COMMANDS[cleaned]
 
-    # Fast local launch for simple "open <app/game/folder>" without chaining
     for prefix in ("open ", "launch ", "start "):
         if cleaned.startswith(prefix):
             target = cleaned[len(prefix) :].strip()
@@ -102,7 +129,6 @@ def _match_instant_command(text: str) -> tuple[str, list[dict]] | None:
             if base in KNOWN_FOLDERS or base in SYSTEM_APPS or _find_app(base) is not None:
                 return f"Opening {base}.", [{"type": "open", "target": target}]
     return None
-WINDOW_TITLE = "Glass Assistant"
 
 
 def _mci_send(command: str) -> str:
@@ -114,34 +140,16 @@ def _mci_send(command: str) -> str:
 def _ensure_single_instance() -> object | None:
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\GlassDesktopAssistantMutex")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        hwnd = ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE)
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
         return None
     return mutex
 
 
-def _get_work_area() -> tuple[int, int, int, int]:
-    rect = wintypes.RECT()
-    ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
-    return rect.left, rect.top, rect.right, rect.bottom
-
-
-def _apply_win11_glass_frame(hwnd: int) -> None:
-    try:
-        # DWMWCP_ROUND = 2 (smooth hardware rounded corners + native drop shadow)
-        corner_pref = ctypes.c_int(2)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 33, ctypes.byref(corner_pref), ctypes.sizeof(corner_pref)
-        )
-        # Subtle glossy dark-silver 1px DWM border (COLORREF 0x00BBGGRR -> #343740)
-        border_color = ctypes.c_int(0x00403734)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 34, ctypes.byref(border_color), ctypes.sizeof(border_color)
-        )
-    except Exception:
-        pass
+def _lerp_hex(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> str:
+    t = max(0.0, min(1.0, t))
+    r = int(round(c1[0] + (c2[0] - c1[0]) * t))
+    g = int(round(c1[1] + (c2[1] - c1[1]) * t))
+    b = int(round(c1[2] + (c2[2] - c1[2]) * t))
+    return f"#{r:02x}{g:02x}{b:02x}"
 
 
 class VoiceSpeaker:
@@ -159,7 +167,12 @@ class VoiceSpeaker:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def speak(self, text: str, on_level: callable = None) -> None:
+    def speak(
+        self,
+        text: str,
+        on_level: callable = None,
+        on_progress: callable = None,
+    ) -> None:
         cleaned = " ".join(text.split()).strip()
         if not cleaned:
             return
@@ -173,25 +186,43 @@ class VoiceSpeaker:
             asyncio.run(edge_tts.Communicate(cleaned, VOICE_NAME, rate="+12%").save(str(mp3_path)))
             if self._stop_event.is_set():
                 return
-            self._play_mp3_blocking(mp3_path, on_level)
+            self._play_mp3_blocking(mp3_path, on_level, on_progress)
         except Exception:
             if not self._stop_event.is_set():
                 self._fallback_windows_tts(cleaned)
         finally:
             self._speaking = False
+            if on_progress and not self._stop_event.is_set():
+                on_progress(1.0)
             if on_level:
                 on_level(0.0)
 
-    def _play_mp3_blocking(self, mp3_path: Path, on_level: callable) -> None:
+    def _play_mp3_blocking(
+        self,
+        mp3_path: Path,
+        on_level: callable,
+        on_progress: callable = None,
+    ) -> None:
         alias = f"tts_{int(time.time() * 1000)}"
         _mci_send(f'open "{mp3_path}" type mpegvideo alias {alias}')
         try:
+            _mci_send(f"set {alias} time format milliseconds")
+            try:
+                total_ms = int(_mci_send(f"status {alias} length").strip() or 0)
+            except ValueError:
+                total_ms = 0
             _mci_send(f"play {alias}")
             t0 = time.time()
             while not self._stop_event.is_set():
                 mode = _mci_send(f"status {alias} mode").strip().lower()
                 if mode != "playing":
                     break
+                if on_progress and total_ms > 0:
+                    try:
+                        pos_ms = int(_mci_send(f"status {alias} position").strip() or 0)
+                        on_progress(min(1.0, max(0.0, pos_ms / total_ms)))
+                    except ValueError:
+                        pass
                 if on_level:
                     t = time.time() - t0
                     pulse = 0.35 + 0.35 * abs(math.sin(t * 7.2)) + 0.2 * abs(math.cos(t * 11.3))
@@ -219,189 +250,238 @@ class VoiceSpeaker:
         )
 
 
-class GlossyCapsuleRenderer:
-    """Pre-bakes an Apple-style glossy dark-glass capsule and composites smooth bars."""
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_byte),
+        ("BlendFlags", ctypes.c_byte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
 
-    def __init__(self, width_px: int, height_px: int) -> None:
-        self.w = width_px
-        self.h = height_px
-        self.ss = 2  # 2x supersampling for crisp anti-aliased edges
-        self.sw = width_px * self.ss
-        self.sh = height_px * self.ss
 
-        pad_x = int(self.sw * 0.13)
-        pad_y = int(self.sh * 0.18)
-        self.box = (pad_x, pad_y, self.sw - pad_x, self.sh - pad_y)
-        self.radius = (self.box[3] - self.box[1]) // 2
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
 
-        self._glass_shell = self._bake_glass_shell()
-        self._glow_idle = self._bake_glow((220, 228, 245), alpha=26, blur=22)
-        self._glow_active = self._bake_glow((110, 195, 255), alpha=72, blur=28)
 
-    def _bake_glow(self, rgb: tuple[int, int, int], alpha: int, blur: int) -> Image.Image:
-        layer = Image.new("RGBA", (self.sw, self.sh), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(layer)
-        x0, y0, x1, y1 = self.box
-        draw.rounded_rectangle(
-            (x0 + 6, y0 + 6, x1 - 6, y1 + 8),
-            radius=self.radius,
-            fill=(*rgb, alpha),
+class DivineGoldenGlow:
+    """Click-through per-pixel alpha golden holy-light gradient bleeding inward from screen edges."""
+
+    def __init__(self, parent: tk.Tk, width: int, height: int) -> None:
+        self.w = width
+        self.h = height
+        self.current_alpha = -1
+
+        self.win = tk.Toplevel(parent)
+        self.win.overrideredirect(True)
+        self.win.geometry(f"{width}x{height}+0+0")
+        self.win.attributes("-topmost", True)
+        self.win.update_idletasks()
+
+        self.hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+        u32 = ctypes.windll.user32
+        ex = u32.GetWindowLongPtrW(self.hwnd, -20)
+        u32.SetWindowLongPtrW(
+            self.hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080
         )
-        return layer.filter(ImageFilter.GaussianBlur(radius=blur))
+        u32.SetWindowDisplayAffinity(self.hwnd, 0x00000011)
 
-    def _bake_glass_shell(self) -> Image.Image:
-        x0, y0, x1, y1 = self.box
-        cw = x1 - x0
-        ch = y1 - y0
+        # Build soft inward golden gradient at 1/2 resolution, then upscale cleanly
+        sw = max(2, width // 2)
+        sh = max(2, height // 2)
+        glow_depth = max(22.0, min(sw, sh) * 0.065)
 
-        # Vertical smoked-glass gradient body
-        grad = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        px = grad.load()
-        for y in range(ch):
-            t = y / max(1, ch - 1)
-            # Top lighter charcoal -> deep obsidian center -> subtle bottom bounce
-            if t < 0.55:
-                k = t / 0.55
-                r = int(46 * (1 - k) + 21 * k)
-                g = int(49 * (1 - k) + 23 * k)
-                b = int(58 * (1 - k) + 29 * k)
-            else:
-                k = (t - 0.55) / 0.45
-                r = int(21 * (1 - k) + 30 * k)
-                g = int(23 * (1 - k) + 33 * k)
-                b = int(29 * (1 - k) + 41 * k)
-            for x in range(cw):
-                px[x, y] = (r, g, b, 245)
+        xs = np.arange(sw, dtype=np.float32)
+        ys = np.arange(sh, dtype=np.float32)
+        dx = np.minimum(xs, (sw - 1) - xs)[None, :]
+        dy = np.minimum(ys, (sh - 1) - ys)[:, None]
 
-        mask = Image.new("L", (cw, ch), 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, cw - 1, ch - 1), radius=self.radius, fill=255)
+        tx = np.clip(1.0 - dx / glow_depth, 0.0, 1.0)
+        ty = np.clip(1.0 - dy / glow_depth, 0.0, 1.0)
+        edge_t = 1.0 - (1.0 - tx) * (1.0 - ty)
+        falloff = edge_t ** 2.8
 
-        shell = Image.new("RGBA", (self.sw, self.sh), (0, 0, 0, 0))
-        shell.paste(grad, (x0, y0), mask)
+        # Bright holy white-gold at the very edge -> warm radiant gold bleeding inward -> 0 at center
+        alpha_f = np.clip(falloff * 235.0, 0.0, 255.0)
+        r_f = np.full((sh, sw), 255.0, dtype=np.float32)
+        g_f = np.broadcast_to(188.0 + 54.0 * (edge_t ** 3.0), (sh, sw))
+        b_f = np.broadcast_to(42.0 + 138.0 * (edge_t ** 4.0), (sh, sw))
 
-        # Curved top glossy specular glass reflection (Apple Aqua / Liquid Glass sheen)
-        gloss = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        gpx = gloss.load()
-        gloss_h = int(ch * 0.48)
-        for y in range(gloss_h):
-            t = y / max(1, gloss_h - 1)
-            a = int(58 * ((1.0 - t) ** 1.7))
-            for x in range(cw):
-                gpx[x, y] = (255, 255, 255, a)
-
-        gloss_mask = Image.new("L", (cw, ch), 0)
-        inset = 5
-        ImageDraw.Draw(gloss_mask).rounded_rectangle(
-            (inset, inset - 1, cw - 1 - inset, gloss_h + int(self.radius * 0.35)),
-            radius=max(8, self.radius - inset),
-            fill=255,
+        self._half_rgba = np.empty((sh, sw, 4), dtype=np.uint8)
+        self._half_rgba[..., 0] = r_f.astype(np.uint8)
+        self._half_rgba[..., 1] = g_f.astype(np.uint8)
+        self._half_rgba[..., 2] = b_f.astype(np.uint8)
+        self._half_rgba[..., 3] = alpha_f.astype(np.uint8)
+        self._half_alpha_f = alpha_f
+        # Normalized progress [0..1] from bottom-right corner to top-left corner along both edges
+        self._half_prog = (((sw - 1) - xs)[None, :] + ((sh - 1) - ys)[:, None]) / float(
+            max(1, (sw - 1) + (sh - 1))
         )
-        gloss_clipped = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        gloss_clipped.paste(gloss, (0, 0), gloss_mask)
-        shell.alpha_composite(gloss_clipped, (x0, y0))
+        self._full_raw = self._rgba_to_premul_bgra_bytes(self._half_rgba)
+        self._dot_raw = self._build_dot_bgra_bytes(width, height)
+        self._mode = "none"  # "full" | "partial" | "dot" | "none"
 
-        # Crisp specular rim highlight (brighter on top edge, subtle around full capsule)
-        rim = Image.new("RGBA", (self.sw, self.sh), (0, 0, 0, 0))
-        rdraw = ImageDraw.Draw(rim)
-        rdraw.rounded_rectangle(
-            (x0, y0, x1 - 1, y1 - 1),
-            radius=self.radius,
-            outline=(255, 255, 255, 42),
-            width=2,
+        gdi32 = ctypes.windll.gdi32
+        u32.GetDC.argtypes = [wintypes.HWND]
+        u32.GetDC.restype = wintypes.HDC
+        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        u32.UpdateLayeredWindow.argtypes = [
+            wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE),
+            wintypes.HDC, ctypes.POINTER(wintypes.POINT), wintypes.COLORREF, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        u32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+        self._hdc_scr = u32.GetDC(None)
+        self._hdc_mem = gdi32.CreateCompatibleDC(self._hdc_scr)
+        bmi = _BITMAPINFOHEADER(
+            ctypes.sizeof(_BITMAPINFOHEADER), width, -height, 1, 32, 0, 0, 0, 0, 0, 0
         )
-        # Extra bright top-edge specular arc
-        top_clip = Image.new("RGBA", (self.sw, self.sh), (0, 0, 0, 0))
-        tdraw = ImageDraw.Draw(top_clip)
-        tdraw.rounded_rectangle(
-            (x0, y0, x1 - 1, y1 - 1),
-            radius=self.radius,
-            outline=(255, 255, 255, 95),
-            width=2,
+        bits = ctypes.c_void_p()
+        self._hbmp = gdi32.CreateDIBSection(
+            self._hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
         )
-        fade_mask = Image.new("L", (self.sw, self.sh), 0)
-        fpx = fade_mask.load()
-        for y in range(y0, min(self.sh, y0 + int(ch * 0.42))):
-            t = (y - y0) / max(1, ch * 0.42)
-            val = int(255 * (1.0 - t))
-            for x in range(x0, x1):
-                fpx[x, y] = val
-        shell = Image.alpha_composite(shell, rim)
-        top_only = Image.new("RGBA", (self.sw, self.sh), (0, 0, 0, 0))
-        top_only.paste(top_clip, (0, 0), fade_mask)
-        shell = Image.alpha_composite(shell, top_only)
-        return shell
+        self._bits = bits
+        ctypes.memmove(self._bits, self._full_raw, len(self._full_raw))
+        self._old_bmp = gdi32.SelectObject(self._hdc_mem, self._hbmp)
+        self.set_intensity(0.0)
 
-    def render_frame(self, mode: str, level: float, phase: float, bg_rgb: tuple[int, int, int]) -> Image.Image:
-        canvas = Image.new("RGBA", (self.sw, self.sh), (*bg_rgb, 255))
+    def _rgba_to_premul_bgra_bytes(self, half_rgba: np.ndarray) -> bytes:
+        img = Image.fromarray(half_rgba, mode="RGBA").resize(
+            (self.w, self.h), Image.Resampling.BILINEAR
+        )
+        arr = np.array(img, dtype=np.uint16)
+        a16 = arr[..., 3:4]
+        bgra = np.empty((self.h, self.w, 4), dtype=np.uint8)
+        bgra[..., 0] = (arr[..., 2:3] * a16 // 255).astype(np.uint8)[..., 0]
+        bgra[..., 1] = (arr[..., 1:2] * a16 // 255).astype(np.uint8)[..., 0]
+        bgra[..., 2] = (arr[..., 0:1] * a16 // 255).astype(np.uint8)[..., 0]
+        bgra[..., 3] = arr[..., 3].astype(np.uint8)
+        return bgra.tobytes()
 
-        if mode in ("listening", "speaking"):
-            canvas = Image.alpha_composite(canvas, self._glow_active)
-        else:
-            canvas = Image.alpha_composite(canvas, self._glow_idle)
+    def _build_dot_bgra_bytes(self, width: int, height: int) -> bytes:
+        """Pre-bake a full-screen premultiplied BGRA buffer with only the glowing holy-gold corner orb."""
+        buf = np.zeros((height, width, 4), dtype=np.uint8)
+        cx, cy = width - 22, height - 58
+        rad = 22
+        y0, y1 = max(0, cy - rad), min(height, cy + rad + 1)
+        x0, x1 = max(0, cx - rad), min(width, cx + rad + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        dist = np.hypot(xx - cx, yy - cy).astype(np.float32)
 
-        canvas = Image.alpha_composite(canvas, self._glass_shell)
+        t = np.clip(1.0 - dist / float(rad), 0.0, 1.0)
+        # Soft radiant halo + bright white-gold core
+        halo_a = (t ** 2.6) * 210.0
+        core_t = np.clip(1.0 - dist / 6.0, 0.0, 1.0)
+        core_a = (core_t ** 1.4) * 255.0
+        alpha = np.clip(np.maximum(halo_a, core_a), 0.0, 255.0)
 
-        # Draw 5 minimal rounded glossy white audio bars inside the glass capsule
-        draw = ImageDraw.Draw(canvas)
-        cx = self.sw // 2
-        cy = self.sh // 2
-        ch = self.box[3] - self.box[1]
+        r = np.full_like(alpha, 255.0)
+        g = np.clip(188.0 + 62.0 * (core_t ** 1.2), 0.0, 255.0)
+        b = np.clip(40.0 + 165.0 * (core_t ** 1.4), 0.0, 255.0)
 
-        bar_w = max(8, int(ch * 0.095))
-        gap = int(bar_w * 1.95)
-        max_bar_h = int(ch * 0.56)
-        min_bar_h = bar_w
+        buf[y0:y1, x0:x1, 0] = (b * alpha / 255.0).astype(np.uint8)
+        buf[y0:y1, x0:x1, 1] = (g * alpha / 255.0).astype(np.uint8)
+        buf[y0:y1, x0:x1, 2] = (r * alpha / 255.0).astype(np.uint8)
+        buf[y0:y1, x0:x1, 3] = alpha.astype(np.uint8)
+        return buf.tobytes()
 
-        profile = (0.46, 0.76, 1.0, 0.76, 0.46)
-        offsets = (-2, -1, 0, 1, 2)
+    def set_wrap_progress(self, eased_t: float, intensity: float = 0.88) -> None:
+        """Render the two symmetric holy-light gradient streams up to `eased_t` in [0, 1]."""
+        feather = 0.12
+        head = eased_t * (1.0 + feather)
+        mask = np.clip((head - self._half_prog) / feather, 0.0, 1.0)
+        partial = self._half_rgba.copy()
+        partial[..., 3] = (self._half_alpha_f * mask).astype(np.uint8)
+        raw_bytes = self._rgba_to_premul_bgra_bytes(partial)
+        ctypes.memmove(self._bits, raw_bytes, len(raw_bytes))
+        self._mode = "partial"
+        self.current_alpha = -1
+        self.set_intensity(intensity)
 
-        for idx, mult in enumerate(profile):
-            if mode == "idle":
-                breath = 0.22 + 0.06 * math.sin(phase + idx * 0.55)
-                norm_h = breath * mult
-                bar_color = (235, 238, 245, 215)
-            elif mode == "thinking":
-                wave = 0.5 + 0.5 * math.sin(phase * 2.4 - idx * 0.75)
-                norm_h = 0.20 + 0.58 * wave
-                bar_color = (242, 245, 255, 240)
-            elif mode == "listening":
-                flutter = 0.78 + 0.22 * math.sin(phase * 3.1 + idx * 1.2)
-                norm_h = (0.22 + 0.78 * min(1.0, level * 1.35) * flutter) * mult
-                bar_color = (255, 255, 255, 250)
-            else:  # speaking
-                flutter = 0.75 + 0.25 * math.sin(phase * 2.8 + idx * 1.1)
-                norm_h = (0.20 + 0.75 * min(1.0, level) * flutter) * mult
-                bar_color = (235, 246, 255, 248)
+    def set_dot_intensity(self, intensity: float) -> None:
+        if self._mode != "dot":
+            ctypes.memmove(self._bits, self._dot_raw, len(self._dot_raw))
+            self._mode = "dot"
+            self.current_alpha = -1
+        self.set_intensity(intensity)
 
-            bh = max(min_bar_h, min(max_bar_h, int(min_bar_h + norm_h * (max_bar_h - min_bar_h))))
-            bx = cx + offsets[idx] * gap
-            draw.rounded_rectangle(
-                (bx - bar_w // 2, cy - bh // 2, bx + bar_w // 2, cy + bh // 2),
-                radius=bar_w // 2,
-                fill=bar_color,
-            )
+    def set_full_intensity(self, intensity: float) -> None:
+        if self._mode != "full":
+            ctypes.memmove(self._bits, self._full_raw, len(self._full_raw))
+            self._mode = "full"
+            self.current_alpha = -1
+        self.set_intensity(intensity)
 
-        return canvas.resize((self.w, self.h), Image.Resampling.BILINEAR)
+    def set_intensity(self, intensity: float) -> None:
+        alpha = max(0, min(255, int(round(intensity * 255))))
+        if alpha == self.current_alpha:
+            return
+        self.current_alpha = alpha
+        pt_dst = wintypes.POINT(0, 0)
+        sz = wintypes.SIZE(self.w, self.h)
+        pt_src = wintypes.POINT(0, 0)
+        bf = _BLENDFUNCTION(0, 0, alpha, 1)
+        ctypes.windll.user32.UpdateLayeredWindow(
+            self.hwnd,
+            self._hdc_scr,
+            ctypes.byref(pt_dst),
+            ctypes.byref(sz),
+            self._hdc_mem,
+            ctypes.byref(pt_src),
+            0,
+            ctypes.byref(bf),
+            2,
+        )
+
+    def close(self) -> None:
+        try:
+            ctypes.windll.gdi32.SelectObject(self._hdc_mem, self._old_bmp)
+            ctypes.windll.gdi32.DeleteObject(self._hbmp)
+            ctypes.windll.gdi32.DeleteDC(self._hdc_mem)
+            ctypes.windll.user32.ReleaseDC(0, self._hdc_scr)
+        except Exception:
+            pass
 
 
-class GlassAssistantWindow(ctk.CTk):
-    BG_HEX = "#131418"
-    BG_RGB = (19, 20, 24)
-    SURFACE_HEX = "#1b1d23"
-    BORDER_HEX = "#2b2e37"
+class GoldenOverlayApp(tk.Tk):
+    """Click-through fullscreen holy-gold glow + 4-second top-left text overlay."""
 
     def __init__(self) -> None:
         super().__init__()
-        ctk.set_appearance_mode("dark")
-
         self.brain = AntigravityBrain()
         self.speaker = VoiceSpeaker()
         self.recognizer = sr.Recognizer()
 
         self.state_mode = "idle"  # idle | listening | thinking | speaking
+        self.vision_active = False
         self.audio_level = 0.0
         self.display_level = 0.0
         self.phase = 0.0
+
         self.voice_modes = ("manual", "wake", "auto")
         self.voice_mode_idx = 0
         self.screen_modes = ("auto", "always", "off")
@@ -411,255 +491,353 @@ class GlassAssistantWindow(ctk.CTk):
         self._cancel_event = threading.Event()
         self._busy_lock = threading.Lock()
         self._mic_lock = threading.Lock()
+        self._ui_queue: queue.Queue = queue.Queue()
         self._manual_listen_pending = False
         self._interrupt_active = False
         self._active_goal = ""
         self._active_plan = ""
         self._f8_was_down = False
-        self._drag_x = 0
-        self._drag_y = 0
+        self._esc_was_down = False
         self._hwnd = 0
         self._last_external_hwnd: int | None = None
-        self._capsule_photo: ImageTk.PhotoImage | None = None
+        self._toast_seq = 0
+        self._pending_toast: tuple[str, str, int] | None = None
+        self._tray_icon: pystray.Icon | None = None
+        self._anim_mode = "idle"  # idle | wrap_in | active | unwrap_out
+        self._anim_t = 0.0
+        self._was_active = False
 
-        self._setup_window()
-        self._build_ui()
-        self._position_bottom_right()
+        self._setup_overlay()
+        self._build_canvas()
+        self._start_tray()
 
-        self.bind("<Escape>", lambda _e: self._cancel_active())
-        self.after(33, self._animate_capsule)
-        self.after(60, self._poll_hotkey)
+        self._show_toast("Ready", "Press F8 to talk · Right-click tray icon for Mic/Vision modes")
+        self.after(30, self._drain_ui_queue)
+        self.after(45, self._animate_glow)
+        self.after(60, self._poll_hotkeys)
 
-    def _setup_window(self) -> None:
+    def _setup_overlay(self) -> None:
         self.title(WINDOW_TITLE)
+        self.screen_w = self.winfo_screenwidth()
+        self.screen_h = self.winfo_screenheight()
         self.overrideredirect(True)
+        self.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
+        self.configure(bg=TRANSPARENT_KEY)
+        self.attributes("-transparentcolor", TRANSPARENT_KEY)
         self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.95)
-        self.configure(fg_color=self.BG_HEX)
-
-    def _position_bottom_right(self) -> None:
-        scale = self._get_window_scaling()
-        logical_w, logical_h = 348, 344
-        phys_w = int(round(logical_w * scale))
-        phys_h = int(round(logical_h * scale))
-
-        _left, _top, right, bottom = _get_work_area()
-        margin = int(round(20 * scale))
-        pos_x = max(16, right - phys_w - margin)
-        pos_y = max(16, bottom - phys_h - margin)
-
-        # Call base Tk geometry directly with exact physical coordinates to prevent CTk double-scaling
-        tk.Tk.geometry(self, f"{phys_w}x{phys_h}+{pos_x}+{pos_y}")
         self.update_idletasks()
 
         self._hwnd = ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
-        _apply_win11_glass_frame(self._hwnd)
+        u32 = ctypes.windll.user32
+        ex = u32.GetWindowLongPtrW(self._hwnd, -20)
+        # Click-through + never steal focus + hidden from Alt+Tab + excluded from screenshots
+        u32.SetWindowLongPtrW(
+            self._hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080
+        )
+        u32.SetWindowDisplayAffinity(self._hwnd, 0x00000011)
 
-    def _build_ui(self) -> None:
-        scale = self._get_window_scaling()
-        font_family = "Segoe UI Variable Text"
-
-        # Subtle glossy top highlight bar inside window
-        self.root_frame = ctk.CTkFrame(
+    def _build_canvas(self) -> None:
+        self.canvas = tk.Canvas(
             self,
-            fg_color=self.BG_HEX,
-            corner_radius=0,
-        )
-        self.root_frame.pack(fill="both", expand=True)
-
-        # Minimal Header Bar (draggable)
-        header = ctk.CTkFrame(self.root_frame, fg_color="transparent", height=30)
-        header.pack(fill="x", padx=16, pady=(12, 2))
-        header.bind("<ButtonPress-1>", self._start_drag)
-        header.bind("<B1-Motion>", self._on_drag)
-
-        self.dot_lbl = ctk.CTkLabel(
-            header,
-            text="●",
-            font=ctk.CTkFont(family=font_family, size=10),
-            text_color="#8e8e93",
-            width=12,
-        )
-        self.dot_lbl.pack(side="left", padx=(0, 5))
-        self.dot_lbl.bind("<ButtonPress-1>", self._start_drag)
-        self.dot_lbl.bind("<B1-Motion>", self._on_drag)
-
-        self.status_lbl = ctk.CTkLabel(
-            header,
-            text="Ready · F8",
-            font=ctk.CTkFont(family=font_family, size=12, weight="bold"),
-            text_color="#e5e5ea",
-        )
-        self.status_lbl.pack(side="left")
-        self.status_lbl.bind("<ButtonPress-1>", self._start_drag)
-        self.status_lbl.bind("<B1-Motion>", self._on_drag)
-
-        close_btn = ctk.CTkButton(
-            header,
-            text="✕",
-            width=24,
-            height=24,
-            corner_radius=12,
-            fg_color="transparent",
-            hover_color="#2c1f24",
-            text_color="#8e8e93",
-            font=ctk.CTkFont(size=11),
-            command=self._on_close,
-        )
-        close_btn.pack(side="right")
-
-        min_btn = ctk.CTkButton(
-            header,
-            text="—",
-            width=24,
-            height=24,
-            corner_radius=12,
-            fg_color="transparent",
-            hover_color="#23252d",
-            text_color="#8e8e93",
-            font=ctk.CTkFont(size=11),
-            command=self._minimize_window,
-        )
-        min_btn.pack(side="right", padx=(0, 2))
-
-        self.wake_btn = ctk.CTkButton(
-            header,
-            text="Mic: F8",
-            width=64,
-            height=23,
-            corner_radius=11,
-            fg_color=self.SURFACE_HEX,
-            hover_color="#262932",
-            border_width=1,
-            border_color=self.BORDER_HEX,
-            text_color="#98989f",
-            font=ctk.CTkFont(family=font_family, size=11),
-            command=self._cycle_voice_mode,
-        )
-        self.wake_btn.pack(side="right", padx=(0, 6))
-
-        self.screen_btn = ctk.CTkButton(
-            header,
-            text="Vision: Auto",
-            width=78,
-            height=23,
-            corner_radius=11,
-            fg_color=self.SURFACE_HEX,
-            hover_color="#262932",
-            border_width=1,
-            border_color=self.BORDER_HEX,
-            text_color="#c7c7cc",
-            font=ctk.CTkFont(family=font_family, size=11),
-            command=self._cycle_screen_mode,
-        )
-        self.screen_btn.pack(side="right", padx=(0, 5))
-
-        # Centerpiece: Glossy Apple Liquid-Glass Capsule Button
-        cap_phys_w = int(round(196 * scale))
-        cap_phys_h = int(round(76 * scale))
-        self.renderer = GlossyCapsuleRenderer(cap_phys_w, cap_phys_h)
-
-        self.capsule_canvas = tk.Canvas(
-            self.root_frame,
-            width=cap_phys_w,
-            height=cap_phys_h,
-            bg=self.BG_HEX,
+            width=self.screen_w,
+            height=self.screen_h,
+            bg=TRANSPARENT_KEY,
             highlightthickness=0,
             bd=0,
-            cursor="hand2",
         )
-        self.capsule_canvas.pack(pady=(6, 6))
-        self.capsule_canvas.bind("<Button-1>", lambda _e: self.toggle_listen())
+        self.canvas.pack(fill="both", expand=True)
 
-        # Minimal Spotlight / Apple Intelligence Bottom Input Pill (packed bottom first so it never clips)
-        input_pill = ctk.CTkFrame(
-            self.root_frame,
-            fg_color=self.SURFACE_HEX,
-            corner_radius=19,
-            border_width=1,
-            border_color="#2e323c",
-            height=38,
-        )
-        input_pill.pack(side="bottom", fill="x", padx=16, pady=(0, 14))
-        input_pill.pack_propagate(False)
+        # Divine golden holy-light inward gradient overlay + glowing corner orb (per-pixel alpha)
+        self.glow = DivineGoldenGlow(self, self.screen_w, self.screen_h)
 
-        send_btn = ctk.CTkButton(
-            input_pill,
-            text="↑",
-            width=26,
-            height=26,
-            corner_radius=13,
-            fg_color="#e5e5ea",
-            hover_color="#ffffff",
-            text_color="#111216",
-            font=ctk.CTkFont(family=font_family, size=13, weight="bold"),
-            command=self._submit_typed_command,
+        # Top-left floating text only (inset at x=70, y=110; adaptive contrast + 1px shadow)
+        self._toast_title_shadow = self.canvas.create_text(
+            71, 111,
+            anchor="nw",
+            text="",
+            fill="#110f0c",
+            font=("Segoe UI", 10, "bold"),
+            state="hidden",
         )
-        send_btn.pack(side="right", padx=(4, 6))
-
-        self.entry = ctk.CTkEntry(
-            input_pill,
-            placeholder_text="Ask anything…",
-            fg_color="transparent",
-            border_width=0,
-            text_color="#f5f5f7",
-            placeholder_text_color="#6e7078",
-            font=ctk.CTkFont(family=font_family, size=12),
+        self._toast_body_shadow = self.canvas.create_text(
+            71, 132,
+            anchor="nw",
+            text="",
+            fill="#110f0c",
+            font=("Segoe UI", 11, "bold"),
+            width=480,
+            state="hidden",
         )
-        self.entry.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=2)
-        self.entry.bind("<Return>", lambda _e: self._submit_typed_command())
-
-        # Clean Frosted Glass Transcript Card
-        transcript_card = ctk.CTkFrame(
-            self.root_frame,
-            fg_color=self.SURFACE_HEX,
-            corner_radius=16,
-            border_width=1,
-            border_color="#282b34",
+        self._toast_title = self.canvas.create_text(
+            70, 110,
+            anchor="nw",
+            text="",
+            fill="#ffd966",
+            font=("Segoe UI", 10, "bold"),
+            state="hidden",
         )
-        transcript_card.pack(fill="both", expand=True, padx=16, pady=(2, 10))
-
-        self.chat_box = ctk.CTkTextbox(
-            transcript_card,
-            height=90,
-            fg_color="transparent",
-            border_width=0,
-            text_color="#f5f5f7",
-            font=ctk.CTkFont(family=font_family, size=12),
-            wrap="word",
-            activate_scrollbars=False,
-        )
-        self.chat_box.pack(fill="both", expand=True, padx=10, pady=8)
-        self.chat_box._textbox.tag_config("prompt", foreground="#8e8e93")
-        self.chat_box._textbox.tag_config("reply", foreground="#f5f5f7")
-        self.chat_box._textbox.tag_config("meta", foreground="#64d2ff")
-        self._render_conversation(
-            user_text="",
-            reply_text="Tap the glass pill or press F8 to talk, or ask anything below.",
-            actions_list=[],
+        self._toast_body = self.canvas.create_text(
+            70, 131,
+            anchor="nw",
+            text="",
+            fill="#fff8eb",
+            font=("Segoe UI", 11, "bold"),
+            width=480,
+            state="hidden",
         )
 
-    def _start_drag(self, event: tk.Event) -> None:
-        self._drag_x = event.x_root - self.winfo_x()
-        self._drag_y = event.y_root - self.winfo_y()
+    def _start_tray(self) -> None:
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((6, 6, 58, 58), fill=(245, 184, 46, 255), outline=(255, 236, 158, 255), width=4)
 
-    def _on_drag(self, event: tk.Event) -> None:
-        new_x = event.x_root - self._drag_x
-        new_y = event.y_root - self._drag_y
-        tk.Tk.geometry(self, f"+{new_x}+{new_y}")
+        menu = pystray.Menu(
+            pystray.MenuItem("Talk / Interrupt (F8)", lambda _i, _m: self._ui(self.toggle_listen)),
+            pystray.MenuItem(
+                lambda _i: f"Mic: {self._get_voice_mode().capitalize()}",
+                lambda _i, _m: self._ui(self._cycle_voice_mode),
+            ),
+            pystray.MenuItem(
+                lambda _i: f"Vision: {self._get_screen_mode().capitalize()}",
+                lambda _i, _m: self._ui(self._cycle_screen_mode),
+            ),
+            pystray.MenuItem("Stop Current Task (Esc)", lambda _i, _m: self._ui(self._cancel_active)),
+            pystray.MenuItem("Quit", lambda _i, _m: self._ui(self._on_close)),
+        )
+        self._tray_icon = pystray.Icon("glass_assistant", img, WINDOW_TITLE, menu)
+        threading.Thread(target=self._tray_icon.run, daemon=True).start()
 
-    def _minimize_window(self) -> None:
-        self.overrideredirect(False)
-        self.iconify()
-        self.bind("<Map>", self._restore_borderless)
+    def _ui(self, fn) -> None:
+        self._ui_queue.put(fn)
 
-    def _restore_borderless(self, _event: tk.Event = None) -> None:
-        if self.state() == "normal":
-            self.unbind("<Map>")
-            self.overrideredirect(True)
-            self.attributes("-topmost", True)
-            hwnd = ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
-            _apply_win11_glass_frame(hwnd)
+    def _drain_ui_queue(self) -> None:
+        for _ in range(32):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
+        self.after(30, self._drain_ui_queue)
+
+    @staticmethod
+    def _pick_toast_palette(luminance: float) -> tuple[str, str, str]:
+        """Return (title_color, body_color, shadow_color) contrasting with background luminance."""
+        if luminance >= 140.0:
+            return ("#8a5a05", "#161412", "#f7f4ec")
+        return ("#ffd966", "#fff8eb", "#110f0c")
+
+    def _sample_top_left_bg(self) -> tuple[float, tuple[int, int, int]]:
+        try:
+            with mss.mss() as sct:
+                mon = sct.monitors[1]
+                shot = sct.grab(
+                    {
+                        "left": mon["left"] + 70,
+                        "top": mon["top"] + 110,
+                        "width": min(460, mon["width"] - 70),
+                        "height": min(85, mon["height"] - 110),
+                    }
+                )
+                arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape((shot.height, shot.width, 4))
+                # BGRA -> perceived luminance + average RGB for fade target
+                b = arr[::4, ::4, 0].astype(np.float32)
+                g = arr[::4, ::4, 1].astype(np.float32)
+                r = arr[::4, ::4, 2].astype(np.float32)
+                lum = float(np.mean(0.299 * r + 0.587 * g + 0.114 * b))
+                rgb = (int(np.mean(r)), int(np.mean(g)), int(np.mean(b)))
+                return (lum, rgb)
+        except Exception:
+            return (40.0, (17, 15, 12))
+
+    @staticmethod
+    def _hex_to_rgb(h: str) -> tuple[int, int, int]:
+        h = h.lstrip("#")
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+    def _show_toast(self, title: str, body: str, duration_ms: int = TOAST_DURATION_MS) -> None:
+        is_active = self.vision_active or self.state_mode in ("listening", "thinking", "speaking")
+        if self._anim_mode in ("dot_fade_out", "wrap_in") or (is_active and self._anim_mode == "idle"):
+            self._pending_toast = (title, body, duration_ms)
+            return
+        self._display_toast_now(title, body, duration_ms)
+
+    def _display_toast_now(self, title: str, body: str, duration_ms: int = TOAST_DURATION_MS) -> None:
+        self._toast_seq += 1
+        seq = self._toast_seq
+
+        lum, bg_rgb = self._sample_top_left_bg()
+        title_col, body_col, shadow_col = self._pick_toast_palette(lum)
+        self._toast_colors = (title_col, body_col, shadow_col, bg_rgb)
+
+        for item, txt, col in (
+            (self._toast_title_shadow, title, shadow_col),
+            (self._toast_body_shadow, body, shadow_col),
+            (self._toast_title, title, title_col),
+            (self._toast_body, body, body_col),
+        ):
+            self.canvas.itemconfigure(item, text=txt, fill=col, state="normal")
+            self.canvas.tag_raise(item)
+
+        if duration_ms > 0:
+            self.after(duration_ms, lambda s=seq: self._start_toast_fade(s))
+
+    def _update_toast_body(self, body: str) -> None:
+        if self._pending_toast is not None:
+            title, _, dur = self._pending_toast
+            self._pending_toast = (title, body, dur)
+            return
+        self.canvas.itemconfigure(self._toast_body_shadow, text=body, state="normal")
+        self.canvas.itemconfigure(self._toast_body, text=body, state="normal")
+
+    def _schedule_toast_fade(self, delay_ms: int = 2500) -> None:
+        if self._pending_toast is not None:
+            title, body, _ = self._pending_toast
+            self._pending_toast = (title, body, delay_ms)
+            return
+        seq = self._toast_seq
+        self.after(delay_ms, lambda s=seq: self._start_toast_fade(s))
+
+    def _start_toast_fade(self, seq: int) -> None:
+        if seq != self._toast_seq:
+            return
+        self._step_toast_fade(seq, 0)
+
+    def _step_toast_fade(self, seq: int, step: int) -> None:
+        if seq != self._toast_seq:
+            return
+        steps = 10
+        if step >= steps:
+            self._hide_toast_if_current(seq)
+            return
+        t = (step + 1) / steps
+        title_col, body_col, shadow_col, bg_rgb = getattr(
+            self, "_toast_colors", ("#ffd966", "#fff8eb", "#110f0c", (17, 15, 12))
+        )
+        for item, hex_col in (
+            (self._toast_title_shadow, shadow_col),
+            (self._toast_body_shadow, shadow_col),
+            (self._toast_title, title_col),
+            (self._toast_body, body_col),
+        ):
+            self.canvas.itemconfigure(
+                item, fill=_lerp_hex(self._hex_to_rgb(hex_col), bg_rgb, t)
+            )
+        self.after(40, lambda s=seq, n=step + 1: self._step_toast_fade(s, n))
+
+    def _hide_toast_if_current(self, seq: int) -> None:
+        if seq == self._toast_seq:
+            for item in (
+                self._toast_title_shadow,
+                self._toast_body_shadow,
+                self._toast_title,
+                self._toast_body,
+            ):
+                self.canvas.itemconfigure(item, state="hidden")
+
+    def _set_status(self, mode: str, label: str = "") -> None:
+        self.state_mode = mode
+        if label and mode in ("listening", "thinking"):
+            self._show_toast("Glass Assistant", label)
+
+    @staticmethod
+    def _ease_in_out(t: float) -> float:
+        t = max(0.0, min(1.0, t))
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+    def _animate_glow(self) -> None:
+        self.phase += 0.09
+        target = self.audio_level
+        if target > self.display_level:
+            self.display_level += (target - self.display_level) * 0.45
+        else:
+            self.display_level += (target - self.display_level) * 0.18
+
+        is_active = self.vision_active or self.state_mode in ("listening", "thinking", "speaking")
+        if is_active and not self._was_active:
+            if self._anim_mode == "idle":
+                self._anim_mode = "dot_fade_out"
+                self._anim_t = 1.0
+            elif self._anim_mode in ("dot_fade_in", "unwrap_out"):
+                self._anim_mode = "wrap_in"
+        elif not is_active and self._was_active:
+            if self._anim_mode == "dot_fade_out":
+                self._anim_mode = "dot_fade_in"
+            else:
+                self._anim_mode = "unwrap_out"
+                self._anim_t = max(0.0, self._anim_t)
+        self._was_active = is_active
+
+        if self._anim_mode == "dot_fade_out":
+            self._anim_t = max(0.0, self._anim_t - 0.14)
+            self.glow.set_dot_intensity(self._anim_t * 0.9)
+            if self._anim_t <= 0.01:
+                self.glow.set_dot_intensity(0.0)
+                self._anim_mode = "wrap_in"
+                self._anim_t = 0.0
+
+        elif self._anim_mode == "wrap_in":
+            self._anim_t = min(1.0, self._anim_t + 0.034)
+            eased = self._ease_in_out(self._anim_t)
+            self.glow.set_wrap_progress(eased, intensity=0.88)
+            if self._anim_t >= 1.0:
+                self._anim_mode = "active"
+                self.glow.set_full_intensity(0.72)
+                if self._pending_toast is not None:
+                    title, body, dur = self._pending_toast
+                    self._pending_toast = None
+                    self._display_toast_now(title, body, dur)
+
+        elif self._anim_mode == "active":
+            if self.state_mode == "speaking":
+                intensity = min(1.0, 0.22 + 0.78 * self.display_level)
+            elif self.state_mode == "listening":
+                intensity = 0.72 + 0.28 * min(1.0, self.display_level)
+            else:
+                intensity = 0.45 + 0.35 * (0.5 + 0.5 * math.sin(self.phase))
+            self.glow.set_full_intensity(intensity)
+
+        elif self._anim_mode == "unwrap_out":
+            self._anim_t = max(0.0, self._anim_t - 0.034)
+            eased = self._ease_in_out(self._anim_t)
+            if self._anim_t > 0.01:
+                self.glow.set_wrap_progress(eased, intensity=0.85)
+            else:
+                self.glow.set_dot_intensity(0.0)
+                self._anim_mode = "dot_fade_in"
+                self._anim_t = 0.0
+
+        elif self._anim_mode == "dot_fade_in":
+            self._anim_t = min(1.0, self._anim_t + 0.12)
+            self.glow.set_dot_intensity(self._anim_t * 0.75)
+            if self._anim_t >= 1.0:
+                self._anim_mode = "idle"
+
+        else:  # idle — always-on gentle holy-gold glowing breathing orb in bottom-right corner
+            breath = 0.5 + 0.5 * math.sin(self.phase * 0.65)
+            self.glow.set_dot_intensity(0.28 + 0.62 * breath)
+
+        self.after(28, self._animate_glow)
+
+    def _poll_hotkeys(self) -> None:
+        u32 = ctypes.windll.user32
+        fg = u32.GetForegroundWindow()
+        if fg and fg != self._hwnd:
+            self._last_external_hwnd = fg
+
+        f8_down = bool(u32.GetAsyncKeyState(VK_F8) & 0x8000)
+        if f8_down and not self._f8_was_down:
+            self.toggle_listen()
+        self._f8_was_down = f8_down
+
+        esc_down = bool(u32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        if esc_down and not self._esc_was_down and self.state_mode != "idle":
+            self._cancel_active()
+        self._esc_was_down = esc_down
+
+        self.after(60, self._poll_hotkeys)
 
     def _cancel_active(self) -> None:
         self._interrupt_active = False
@@ -668,11 +846,13 @@ class GlassAssistantWindow(ctk.CTk):
         self.brain.clear_goal()
         self._active_goal = ""
         self._active_plan = ""
+        self.vision_active = False
         if self.speaker.is_speaking:
             self.speaker.stop()
         if self.state_mode == "listening":
             self._stop_listen_event.set()
-        self._set_status("idle", "Stopped · F8")
+        self.state_mode = "idle"
+        self._show_toast("Stopped", "Cancelled current task.")
 
     def _on_close(self) -> None:
         self.voice_mode_idx = 0
@@ -681,13 +861,18 @@ class GlassAssistantWindow(ctk.CTk):
         self._stop_listen_event.set()
         self.speaker.stop()
         self.brain.close()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        self.glow.close()
         self.destroy()
 
     def _cycle_screen_mode(self) -> None:
         self.screen_mode_idx = (self.screen_mode_idx + 1) % len(self.screen_modes)
         mode = self.screen_modes[self.screen_mode_idx]
-        labels = {"auto": "Vision: Auto", "always": "Vision: On", "off": "Vision: Off"}
-        self.screen_btn.configure(text=labels[mode])
+        self._show_toast("Vision Mode", f"Vision set to {mode.upper()}")
 
     def _get_screen_mode(self) -> str:
         return self.screen_modes[self.screen_mode_idx]
@@ -695,102 +880,15 @@ class GlassAssistantWindow(ctk.CTk):
     def _get_voice_mode(self) -> str:
         return self.voice_modes[self.voice_mode_idx]
 
-    def _idle_status_label(self) -> str:
-        mode = self._get_voice_mode()
-        if mode == "auto":
-            return "Auto · Listening"
-        if mode == "wake":
-            return 'Say "Assistant"…'
-        return "Ready · F8"
-
     def _cycle_voice_mode(self) -> None:
         was_handsfree = self._get_voice_mode() != "manual"
         self.voice_mode_idx = (self.voice_mode_idx + 1) % len(self.voice_modes)
         mode = self._get_voice_mode()
-        labels = {"manual": "Mic: F8", "wake": "Mic: Wake", "auto": "Mic: Auto"}
-        is_active = mode != "manual"
-
-        self.wake_btn.configure(
-            text=labels[mode],
-            fg_color="#e5e5ea" if is_active else self.SURFACE_HEX,
-            hover_color="#ffffff" if is_active else "#262932",
-            text_color="#111216" if is_active else "#98989f",
-            border_color="#e5e5ea" if is_active else self.BORDER_HEX,
-        )
-
-        if is_active and not was_handsfree:
+        if mode != "manual" and not was_handsfree:
             threading.Thread(target=self._handsfree_loop, daemon=True).start()
-        elif not is_active:
+        elif mode == "manual":
             self._stop_listen_event.set()
-
-        if self.state_mode == "idle":
-            self._set_status("idle", self._idle_status_label())
-
-    def _render_conversation(
-        self,
-        user_text: str,
-        reply_text: str,
-        actions_list: list[str],
-        goal_plan: str = "",
-    ) -> None:
-        tb = self.chat_box._textbox
-        self.chat_box.configure(state="normal")
-        tb.delete("1.0", "end")
-        if user_text:
-            tb.insert("end", f"{user_text}\n", "prompt")
-        if goal_plan:
-            tb.insert("end", f"{goal_plan}\n", "meta")
-        if user_text or goal_plan:
-            tb.insert("end", "\n")
-        if reply_text:
-            tb.insert("end", reply_text, "reply")
-        if actions_list:
-            tail = actions_list[-4:]
-            tb.insert("end", "\n\n" + " · ".join(tail), "meta")
-        self.chat_box.configure(state="disabled")
-
-    def _set_status(self, mode: str, label: str) -> None:
-        self.state_mode = mode
-        dot_colors = {
-            "idle": "#8e8e93",
-            "listening": "#64d2ff",
-            "thinking": "#d1d1d6",
-            "speaking": "#64d2ff",
-        }
-        self.dot_lbl.configure(text_color=dot_colors.get(mode, "#8e8e93"))
-        self.status_lbl.configure(text=label)
-
-    def _poll_hotkey(self) -> None:
-        fg = ctypes.windll.user32.GetForegroundWindow()
-        if fg and fg != self._hwnd:
-            self._last_external_hwnd = fg
-
-        is_down = bool(ctypes.windll.user32.GetAsyncKeyState(VK_F8) & 0x8000)
-        if is_down and not self._f8_was_down:
-            self.toggle_listen()
-        self._f8_was_down = is_down
-        self.after(60, self._poll_hotkey)
-
-    def _animate_capsule(self) -> None:
-        self.phase += 0.09
-        # Smooth spring-like decay/attack so bars glide organically
-        target = self.audio_level
-        if target > self.display_level:
-            self.display_level += (target - self.display_level) * 0.45
-        else:
-            self.display_level += (target - self.display_level) * 0.18
-
-        frame = self.renderer.render_frame(
-            mode=self.state_mode,
-            level=self.display_level,
-            phase=self.phase,
-            bg_rgb=self.BG_RGB,
-        )
-        self._capsule_photo = ImageTk.PhotoImage(frame)
-        self.capsule_canvas.delete("all")
-        self.capsule_canvas.create_image(0, 0, anchor="nw", image=self._capsule_photo)
-
-        self.after(33, self._animate_capsule)
+        self._show_toast("Mic Mode", f"Mic set to {mode.upper()}")
 
     def _handsfree_loop(self) -> None:
         was_speaking = False
@@ -804,16 +902,9 @@ class GlassAssistantWindow(ctk.CTk):
                 time.sleep(0.35)
                 continue
 
-            if (
-                self._manual_listen_pending
-                or self.state_mode == "listening"
-                or self._mic_lock.locked()
-            ):
+            if self._manual_listen_pending or self.state_mode == "listening" or self._mic_lock.locked():
                 time.sleep(0.15)
                 continue
-
-            if self.state_mode == "idle" and not self._busy_lock.locked():
-                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
 
             with self._mic_lock:
                 if self._manual_listen_pending or self.speaker.is_speaking or self._get_voice_mode() == "manual":
@@ -840,7 +931,7 @@ class GlassAssistantWindow(ctk.CTk):
                 prev_goal, prev_plan = self._pause_for_interrupt()
                 self._handle_interrupted_or_new_input(remainder, prev_goal, prev_plan)
             else:
-                self.after(0, self.toggle_listen)
+                self._ui(self.toggle_listen)
 
     def _pause_for_interrupt(self) -> tuple[str, str]:
         was_working = self._busy_lock.locked() or self.state_mode == "thinking"
@@ -861,15 +952,11 @@ class GlassAssistantWindow(ctk.CTk):
         self.brain.clear_goal()
         self._active_goal = ""
         self._active_plan = ""
-        self.after(0, lambda: self._render_conversation(user_text, "Stopped.", []))
-        self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
+        self.vision_active = False
+        self.state_mode = "idle"
+        self._show_toast(user_text, "Stopped.")
 
-    def _handle_interrupted_or_new_input(
-        self,
-        user_text: str,
-        prev_goal: str,
-        prev_plan: str,
-    ) -> None:
+    def _handle_interrupted_or_new_input(self, user_text: str, prev_goal: str, prev_plan: str) -> None:
         if _is_stop_command(user_text):
             self._finish_stop_command(user_text)
             return
@@ -893,14 +980,6 @@ class GlassAssistantWindow(ctk.CTk):
             args=(prev_goal, prev_plan),
             daemon=True,
         ).start()
-
-    def _submit_typed_command(self) -> None:
-        text = self.entry.get().strip()
-        if not text:
-            return
-        self.entry.delete(0, "end")
-        prev_goal, prev_plan = self._pause_for_interrupt()
-        self._handle_interrupted_or_new_input(text, prev_goal, prev_plan)
 
     def _record_and_transcribe(self, max_wait_seconds: float = 6.0, quiet_fail: bool = False) -> str:
         self._stop_listen_event.clear()
@@ -954,10 +1033,7 @@ class GlassAssistantWindow(ctk.CTk):
         except Exception as exc:
             self.audio_level = 0.0
             if not quiet_fail:
-                self.after(
-                    0,
-                    lambda: self._render_conversation("", f"Microphone error: {exc}", []),
-                )
+                self._ui(lambda: self._show_toast("Microphone Error", str(exc)))
             return ""
 
         self.audio_level = 0.0
@@ -972,49 +1048,55 @@ class GlassAssistantWindow(ctk.CTk):
             return ""
         except sr.RequestError as exc:
             if not quiet_fail:
-                self.after(
-                    0,
-                    lambda: self._render_conversation("", f"Speech error: {exc}", []),
-                )
+                self._ui(lambda: self._show_toast("Speech Error", str(exc)))
             return ""
 
-    def _active_listen_and_handle(self, prev_goal: str = "", prev_plan: str = "") -> None:
+    def _active_listen_and_handle(
+        self,
+        prev_goal: str = "",
+        prev_plan: str = "",
+        follow_up: bool = False,
+    ) -> None:
         try:
             with self._mic_lock:
                 self._manual_listen_pending = False
                 listen_lbl = 'Listening… (add or say "stop")' if prev_goal else "Listening…"
-                self.after(0, lambda: self._set_status("listening", listen_lbl))
-                user_text = self._record_and_transcribe(max_wait_seconds=6.5, quiet_fail=False)
+                if not follow_up:
+                    self._ui(lambda: self._set_status("listening", listen_lbl))
+                else:
+                    self.state_mode = "listening"
+                wait_s = 7.5 if follow_up else 6.5
+                user_text = self._record_and_transcribe(max_wait_seconds=wait_s, quiet_fail=follow_up)
         finally:
             self._manual_listen_pending = False
 
         if not user_text:
             self._interrupt_active = False
+            self.state_mode = "idle"
             if prev_goal:
                 self.brain.unfinished_goal = prev_goal
                 self.brain.unfinished_plan = prev_plan
-                self.after(0, lambda: self._set_status("idle", "Paused · F8 to add or resume"))
-                self.after(
-                    0,
-                    lambda: self._render_conversation(
-                        prev_goal,
-                        "Paused. Tap the glass pill or press F8 to add instructions, say 'continue', or say 'stop'.",
-                        [],
-                        prev_plan,
-                    ),
+                self._ui(
+                    lambda: self._show_toast(
+                        "Paused", "Press F8 to add instructions, say 'continue', or say 'stop'."
+                    )
                 )
-            else:
-                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
             return
 
         if _is_stop_command(user_text):
-            self._finish_stop_command(user_text)
+            if follow_up:
+                self._interrupt_active = False
+                self.brain.clear_goal()
+                self._active_goal = ""
+                self._active_plan = ""
+                self.state_mode = "idle"
+            else:
+                self._finish_stop_command(user_text)
             return
 
         self._process_command(user_text, prev_goal, prev_plan)
 
     def _process_command(self, user_text: str, prev_goal: str = "", prev_plan: str = "") -> None:
-        # Wait cleanly for any interrupted worker step to exit before starting the updated task
         if not self._busy_lock.acquire(timeout=15.0):
             return
         try:
@@ -1023,34 +1105,8 @@ class GlassAssistantWindow(ctk.CTk):
         finally:
             self._busy_lock.release()
 
-    def _set_win32_ghost(self, ghost: bool) -> None:
-        if not self._hwnd:
-            return
-        u32 = ctypes.windll.user32
-        ex = u32.GetWindowLongPtrW(self._hwnd, -20)
-        if ghost:
-            # Click-through + 0 alpha without ShowWindow toggling so games never lose focus/pause
-            u32.SetWindowLongPtrW(self._hwnd, -20, ex | 0x00080000 | 0x00000020)
-            u32.SetLayeredWindowAttributes(self._hwnd, 0, 0, 2)
-        else:
-            u32.SetWindowLongPtrW(self._hwnd, -20, (ex | 0x00080000) & ~0x00000020)
-            u32.SetLayeredWindowAttributes(self._hwnd, 0, 242, 2)
-
-    def _hide_for_screenshot(self) -> None:
-        self._set_win32_ghost(True)
-        time.sleep(0.02)
-
-    def _restore_after_screenshot(self) -> None:
-        self._set_win32_ghost(False)
-
-    def _hide_for_actions(self) -> None:
-        self._set_win32_ghost(True)
-        if self._last_external_hwnd:
-            focus_hwnd(self._last_external_hwnd)
-        time.sleep(0.03)
-
-    def _restore_after_actions(self) -> None:
-        self._set_win32_ghost(False)
+    def _on_screen_capture_start(self) -> None:
+        self.vision_active = True
 
     def _execute_brain_and_speak(
         self,
@@ -1073,144 +1129,152 @@ class GlassAssistantWindow(ctk.CTk):
                 inst_reply, inst_actions = instant
                 if self._last_external_hwnd:
                     focus_hwnd(self._last_external_hwnd)
-                logs = run_actions(inst_actions, cancel_event=self._cancel_event)
-                self.after(0, lambda: self._render_conversation(user_text, inst_reply, logs))
-                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
+                run_actions(inst_actions, cancel_event=self._cancel_event)
+                self._ui(lambda: self._show_toast(user_text, inst_reply))
+                self.state_mode = "idle"
                 return
 
         all_action_logs: list[str] = []
+        last_actions: list[dict] = []
         last_step_summary = ""
         active_plan = prev_plan
         reply = "Done."
+        expect_reply = False
 
-        for step_idx in range(1, MAX_AGENT_STEPS + 1):
-            if self._cancel_event.is_set():
-                release_all_holds()
-                return
-
-            status_txt = "Thinking…" if step_idx == 1 else f"Step {step_idx} · Working…"
-            self.after(0, lambda s=status_txt: self._set_status("thinking", s))
-            if step_idx == 1:
-                self.after(
-                    0,
-                    lambda g=running_goal, gp=active_plan: self._render_conversation(
-                        g, "Thinking…", [], gp
-                    ),
-                )
-
-            screen_mode = self._get_screen_mode()
-            if step_idx == 1:
-                result = self.brain.ask(
-                    user_text,
-                    screen_mode=screen_mode,
-                    before_capture=self._hide_for_screenshot,
-                    after_capture=self._restore_after_screenshot,
-                    prev_goal=prev_goal,
-                    prev_plan=prev_plan,
-                    force_screen=False,
-                )
-                running_goal = result.get("effective_goal") or running_goal
-                self._active_goal = running_goal
-            else:
-                result = self.brain.ask(
-                    running_goal,
-                    screen_mode=screen_mode,
-                    before_capture=self._hide_for_screenshot,
-                    after_capture=self._restore_after_screenshot,
-                    last_step_summary=last_step_summary,
-                    active_plan=active_plan,
-                    force_screen=(screen_mode != "off"),
-                )
-
-            reply = result["reply"]
-            actions = result["actions"]
-            active_plan = result.get("goal_plan", "") or active_plan
-            self._active_plan = active_plan
-            is_done = result.get("done", True)
-
-            if self._cancel_event.is_set():
-                release_all_holds()
-                return
-
-            step_logs: list[str] = []
-            opened_menu = False
-            if actions:
-                needs_ghost = any(
-                    (a.get("type") or "").lower() in ("click", "drag")
-                    and int(a.get("x_1000", -1)) >= 0
-                    for a in actions
-                )
-                opened_menu = needs_ghost or any(
-                    (a.get("type") or "").lower() == "open"
-                    or (
-                        (a.get("type") or "").lower() == "keys"
-                        and str(a.get("keys", "")).lower() in ("e", "esc", "escape")
-                    )
-                    for a in actions
-                )
-                if self._last_external_hwnd:
-                    focus_hwnd(self._last_external_hwnd)
-                if needs_ghost:
-                    self._hide_for_actions()
-                try:
-                    step_logs = run_actions(actions, cancel_event=self._cancel_event)
-                except Exception as exc:
-                    step_logs = [f"Action error: {exc}"]
-                    is_done = True
-                finally:
-                    if needs_ghost:
-                        self._restore_after_actions()
-
-            if self._cancel_event.is_set():
-                release_all_holds()
-                return
-
-            all_action_logs.extend(step_logs)
-            self.after(
-                0,
-                lambda g=running_goal, r=reply, logs=list(all_action_logs), gp=active_plan: self._render_conversation(
-                    g, r, logs, gp
-                ),
-            )
-
-            if is_done or not actions:
-                self._active_goal = ""
-                self._active_plan = ""
-                break
-
-            summary = ", ".join(step_logs) if step_logs else "executed"
-            last_step_summary = f"{reply} ({summary})"
-
-            settle_ticks = 5 if opened_menu else 1
-            for _ in range(settle_ticks):
+        try:
+            for step_idx in range(1, MAX_AGENT_STEPS + 1):
                 if self._cancel_event.is_set():
                     release_all_holds()
                     return
-                time.sleep(0.1)
+
+                status_txt = "Thinking…" if step_idx == 1 else f"Step {step_idx} · Working…"
+                self._ui(lambda s=status_txt, g=running_goal: self._show_toast(g, s))
+                self.state_mode = "thinking"
+
+                screen_mode = self._get_screen_mode()
+                if step_idx == 1:
+                    result = self.brain.ask(
+                        user_text,
+                        screen_mode=screen_mode,
+                        before_capture=self._on_screen_capture_start,
+                        prev_goal=prev_goal,
+                        prev_plan=prev_plan,
+                        force_screen=False,
+                    )
+                    running_goal = result.get("effective_goal") or running_goal
+                    self._active_goal = running_goal
+                else:
+                    result = self.brain.ask(
+                        running_goal,
+                        screen_mode=screen_mode,
+                        before_capture=self._on_screen_capture_start,
+                        last_step_summary=last_step_summary,
+                        active_plan=active_plan,
+                        force_screen=(screen_mode != "off"),
+                    )
+
+                reply = result["reply"]
+                actions = result["actions"]
+                if actions:
+                    last_actions = actions
+                expect_reply = bool(result.get("expect_reply", False))
+                active_plan = result.get("goal_plan", "") or active_plan
+                self._active_plan = active_plan
+                is_done = result.get("done", True)
+                if result.get("used_screen"):
+                    self.vision_active = True
+
+                if self._cancel_event.is_set():
+                    release_all_holds()
+                    return
+
+                step_logs: list[str] = []
+                opened_menu = False
+                if actions:
+                    opened_menu = any(
+                        (a.get("type") or "").lower() in ("open", "click", "drag")
+                        or (
+                            (a.get("type") or "").lower() == "keys"
+                            and str(a.get("keys", "")).lower() in ("e", "esc", "escape")
+                        )
+                        for a in actions
+                    )
+                    if self._last_external_hwnd:
+                        focus_hwnd(self._last_external_hwnd)
+                    try:
+                        step_logs = run_actions(actions, cancel_event=self._cancel_event)
+                    except Exception as exc:
+                        step_logs = [f"Action error: {exc}"]
+                        is_done = True
+
+                if self._cancel_event.is_set():
+                    release_all_holds()
+                    return
+
+                all_action_logs.extend(step_logs)
+                self._ui(lambda g=running_goal, r=reply: self._show_toast(g, r))
+
+                if is_done or not actions:
+                    self._active_goal = ""
+                    self._active_plan = ""
+                    break
+
+                summary = ", ".join(step_logs) if step_logs else "executed"
+                last_step_summary = f"{reply} ({summary})"
+
+                settle_ticks = 5 if opened_menu else 1
+                for _ in range(settle_ticks):
+                    if self._cancel_event.is_set():
+                        release_all_holds()
+                        return
+                    time.sleep(0.1)
+        finally:
+            self.vision_active = False
 
         if self._cancel_event.is_set() or self._interrupt_active:
+            self.state_mode = "idle"
             return
 
-        self.after(
-            0,
-            lambda g=running_goal, r=reply, logs=list(all_action_logs), gp=active_plan: self._render_conversation(
-                g, r, logs, gp
-            ),
-        )
-        self.after(0, lambda: self._set_status("speaking", "Speaking…"))
+        words = reply.split()
+        first_chunk = words[0] if words else reply
+        self._ui(lambda g=running_goal, b=first_chunk: self._show_toast(g, b, duration_ms=0))
+        self.state_mode = "speaking"
 
         def _speak_async() -> None:
+            last_count = 1 if words else 0
+
             def _set_lvl(val: float) -> None:
                 self.audio_level = val
 
-            self.speaker.speak(reply, on_level=_set_lvl)
-            if not self._interrupt_active and self.state_mode == "speaking":
-                self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
+            def _on_progress(progress: float) -> None:
+                nonlocal last_count
+                if not words:
+                    return
+                count = max(1, min(len(words), int(math.ceil(progress * len(words)))))
+                if count > last_count:
+                    last_count = count
+                    chunk = " ".join(words[:count])
+                    self._ui(lambda c=chunk: self._update_toast_body(c))
+
+            self.speaker.speak(reply, on_level=_set_lvl, on_progress=_on_progress)
+            if words:
+                self._ui(lambda r=reply: self._update_toast_body(r))
+            self._ui(lambda: self._schedule_toast_fade(2500))
+            if self._interrupt_active or self._cancel_event.is_set():
+                return
+
+            if _should_continue_conversation(reply, last_actions, expect_reply):
+                self.state_mode = "listening"
+                time.sleep(0.25)
+                if not self._interrupt_active and not self._cancel_event.is_set():
+                    self._active_listen_and_handle(follow_up=True)
+            elif self.state_mode == "speaking":
+                self.state_mode = "idle"
 
         if not self._cancel_event.is_set():
             threading.Thread(target=_speak_async, daemon=True).start()
         elif not self._interrupt_active and self.state_mode != "listening":
-            self.after(0, lambda: self._set_status("idle", self._idle_status_label()))
+            self.state_mode = "idle"
 
 
 def main() -> None:
@@ -1218,7 +1282,7 @@ def main() -> None:
     mutex = _ensure_single_instance()
     if mutex is None:
         sys.exit(0)
-    app = GlassAssistantWindow()
+    app = GoldenOverlayApp()
     app.mainloop()
 
 

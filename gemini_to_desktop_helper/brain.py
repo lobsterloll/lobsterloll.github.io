@@ -1,6 +1,7 @@
 import json
 import os
 import platform
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -174,8 +175,12 @@ RESPONSE_SCHEMA = {
             "type": "boolean",
             "description": "True ONLY when the user's FINAL goal itself is 100% complete (never true after only an intermediate prerequisite like wooden pickaxe when goal is stone pickaxe).",
         },
+        "expect_reply": {
+            "type": "boolean",
+            "description": "True if your reply asks the user a question or naturally invites a spoken follow-up; False if the task/answer is completely finished and no reply is needed.",
+        },
     },
-    "required": ["reply", "actions", "goal_plan", "done"],
+    "required": ["reply", "actions", "goal_plan", "done", "expect_reply"],
 }
 
 SYSTEM_PROMPT = """You are a friendly, fast desktop voice assistant on Windows.
@@ -183,8 +188,11 @@ Keep 'reply' short, natural, and conversational for Text-to-Speech (plain text, 
 You do NOT execute shell commands yourself — instead, populate the 'actions' array so the desktop controller executes them:
 - To launch apps, games, folders, or websites: use {"type": "open", "target": "<name or url>"}.
 - To type text for the user: use {"type": "type", "text": "<text>", "press_enter": true/false}.
-- To press or hold any keyboard keys/chords for a set duration: use {"type": "keys", "keys": "<key or combo>", "hold_seconds": <0..20>}. Supports all keys: movement ('w','a','s','d','space','w+space' to walk & jump up blocks, 'ctrl+w' to sprint, 'shift' to sneak), game keys ('e' inventory, 'q' drop, '1'..'9' hotbar, 'f1'..'f12', 'esc', 'tab', 'up','down','left','right'), and shortcuts ('ctrl+c', 'alt+tab', 'win+d', 'volumeup', 'playpause').
-- For continuous non-stop movement/mining (when user says 'walk', 'keep walking', 'sprint', 'auto mine' without a close target): use {"type": "hold_start", "keys": "w"} (or "ctrl+w", or "mouse": "left") with "done": true so it runs smoothly non-stop without pausing! Use {"type": "hold_stop"} to stop.
+- To press or hold any keyboard keys/chords for a set duration: use {"type": "keys", "keys": "<key or combo>", "hold_seconds": <0..20>}. Supports all keys: movement ('w','a','s','d','space','w+space' to walk & jump up blocks, 't+w' to sprint, 'shift' to sneak), game keys ('e' inventory, 'q' drop, 'f1'..'f12', 'esc', 'tab', 'up','down','left','right'), mouse side buttons ('mouse4' back, 'mouse5' forward), and shortcuts ('ctrl+c', 'alt+tab', 'win+d', 'volumeup', 'playpause').
+- MINECRAFT KEYBINDS (Junha's custom binds — always use these in Minecraft):
+  * Sprint/run: 't' (hold 't+w' to sprint forward)
+  * Hotbar slots: slot 1='1', slot 2='2', slot 3='3', slot 4='4', slot 5='f', slot 6='c', slot 7='mouse4' (mouse side button back), slot 8='mouse5' (mouse side button forward), slot 9='r'.
+- For continuous non-stop movement/mining (when user says 'walk', 'keep walking', 'sprint', 'auto mine' without a close target): use {"type": "hold_start", "keys": "w"} (or "t+w", or "mouse": "left") with "done": true so it runs smoothly non-stop without pausing! Use {"type": "hold_stop"} to stop.
 - To steer a 3D game camera (first/third person look): use {"type": "camera", "yaw_degrees": <+right / -left>, "pitch_degrees": <+up / -down>}.
 - To click or hold mouse buttons:
   * On UI menus/inventories: {"type": "click", "label": "<name>", "x_1000": <0..1000>, "y_1000": <0..1000>, "double_click": false, "right_click": false}.
@@ -300,6 +308,7 @@ class AntigravityBrain:
 
         self._session_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._out_queue: queue.Queue[str | None] | None = None
         self._turn_count = 0
         self._shot_counter = 0
         self._last_screen_file: Path | None = None
@@ -370,6 +379,21 @@ class AntigravityBrain:
             bufsize=1,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        out_q: queue.Queue[str | None] = queue.Queue()
+        self._out_queue = out_q
+        proc_ref = self._proc
+
+        def _reader() -> None:
+            try:
+                assert proc_ref.stdout is not None
+                for raw_line in proc_ref.stdout:
+                    out_q.put(raw_line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
 
         init_prompt = (
             f"{SYSTEM_PROMPT}\n"
@@ -379,9 +403,10 @@ class AntigravityBrain:
         res = self._send_turn_locked(init_prompt)
         return res is not None
 
-    def _send_turn_locked(self, prompt_text: str) -> dict | None:
+    def _send_turn_locked(self, prompt_text: str, timeout_s: float = 45.0) -> dict | None:
         proc = self._proc
-        if proc is None or proc.stdin is None or proc.stdout is None:
+        out_q = self._out_queue
+        if proc is None or proc.stdin is None or out_q is None:
             return None
 
         safe_prompt = prompt_text.lstrip("/") if prompt_text.startswith("/") else prompt_text
@@ -392,9 +417,20 @@ class AntigravityBrain:
         except OSError:
             return None
 
+        deadline = os.times().elapsed + timeout_s if hasattr(os.times(), "elapsed") else None
+        import time as _time
+        end_t = _time.monotonic() + timeout_s
         while True:
-            line = proc.stdout.readline()
-            if not line:
+            rem = end_t - _time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                line = out_q.get(timeout=min(1.0, rem))
+            except queue.Empty:
+                if proc.poll() is not None:
+                    return None
+                continue
+            if line is None:
                 return None
             line = line.strip()
             if not line.startswith("{"):
@@ -511,6 +547,7 @@ class AntigravityBrain:
             actions = []
         goal_plan = str(payload.get("goal_plan") or "").strip()
         done = bool(payload.get("done", True))
+        expect_reply = bool(payload.get("expect_reply", False))
 
         if done:
             self.unfinished_goal = ""
@@ -527,5 +564,6 @@ class AntigravityBrain:
             "goal_plan": goal_plan,
             "effective_goal": effective_goal,
             "done": done,
+            "expect_reply": expect_reply,
             "used_screen": attach_screen,
         }

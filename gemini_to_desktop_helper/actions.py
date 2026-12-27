@@ -381,6 +381,16 @@ def release_all_holds() -> str:
     return "Released held inputs" if had_any else "No held inputs"
 
 
+_XBUTTON_MAP: dict[str, int] = {
+    "mouse4": 0x0001,
+    "xbutton1": 0x0001,
+    "mouseback": 0x0001,
+    "mouse5": 0x0002,
+    "xbutton2": 0x0002,
+    "mouseforward": 0x0002,
+}
+
+
 def press_keys(
     keys: str,
     hold_seconds: float = 0.0,
@@ -389,6 +399,16 @@ def press_keys(
     cleaned = keys.strip().lower()
     if not cleaned:
         return "No keys provided."
+
+    if cleaned in _XBUTTON_MAP:
+        xb = _XBUTTON_MAP[cleaned]
+        duration = min(20.0, max(0.06, float(hold_seconds or 0.06)))
+        _send_mouse_event(MOUSEEVENTF_XDOWN, mouse_data=xb)
+        try:
+            _sleep_interruptible(duration, cancel_event)
+        finally:
+            _send_mouse_event(MOUSEEVENTF_XUP, mouse_data=xb)
+        return f"Pressed {cleaned}"
 
     sep_norm = cleaned if cleaned in _VK_MAP else cleaned.replace("-", "+")
     parts = [part.strip() for part in sep_norm.split("+") if part.strip()]
@@ -485,6 +505,8 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_XDOWN = 0x0080
+MOUSEEVENTF_XUP = 0x0100
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
@@ -621,8 +643,8 @@ class _INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
 
-def _send_mouse_event(flags: int, dx: int = 0, dy: int = 0) -> None:
-    inp = _INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=_MOUSEINPUT(dx, dy, 0, flags, 0, 0)))
+def _send_mouse_event(flags: int, dx: int = 0, dy: int = 0, mouse_data: int = 0) -> None:
+    inp = _INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=_MOUSEINPUT(dx, dy, mouse_data, flags, 0, 0)))
     _USER32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 

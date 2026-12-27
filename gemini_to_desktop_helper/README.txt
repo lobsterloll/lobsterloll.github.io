@@ -23,19 +23,30 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
 2. Open Google Antigravity once and sign in with your own Google account.
 3. Double-click "Start Assistant.bat".
    (On first run, it automatically installs the required Python packages.)
-4. Wait ~5 seconds for the floating glass window to finish warming up.
+4. Wait ~5 seconds for the glowing golden corner orb to appear in the bottom-right.
 
 
-3. HOW TO USE
--------------
-- Talk: Click the glowing glass pill (or press F8 from anywhere) and speak.
-  It automatically stops recording ~0.7s after you finish speaking.
-- Type: Type any command into "Ask anything..." and press Enter.
-- Mic modes (top bar):
-  * Mic: F8 (default) — tap the glass pill or press F8 to talk.
-  * Mic: Wake — hands-free wake word ("Hey Siri", "Assistant", or "Jarvis").
+3. HOW TO USE & NEW GOLDEN UI
+-----------------------------
+- Idle indicator: A small glowing golden orb breathes gently in the
+  bottom-right corner whenever Glass Assistant is running.
+- Talk (F8): Press F8 from anywhere. The corner orb fades out, two
+  golden holy-light streams wrap around the screen edges to meet at
+  the top-left, and a soft golden border glow lights up while active
+  (pulsing in sync with the AI's voice).
+- Adaptive floating subtitles: Replies appear as clean floating text
+  near the top-left (no background box, auto-contrasting light/dark
+  color), revealing word-by-word with the voice and fading out ~2.5s
+  after speaking finishes.
+- Natural conversation flow: After the AI asks a question or expects a
+  reply, it keeps listening automatically for your next turn without
+  needing F8 again. Say "stop", "thanks", or "bye", stay silent, or
+  press F8 / Esc to end and play the reverse unwrap animation.
+- System tray menu: Right-click the tray icon to switch Mic mode
+  (F8 / Wake / Auto), Vision mode (Auto / On / Off), or Exit.
+  * Mic: F8 (default) — press F8 to start/stop.
+  * Mic: Wake — hands-free wake word ("Hey Siri", "Assistant", "Jarvis").
   * Mic: Auto — always listening; just talk anytime without pressing F8.
-- Vision modes (top bar):
   * Vision: Auto (default) — takes a screenshot only when clicking/looking.
   * Vision: On — sees your screen on every message.
   * Vision: Off — text-only mode (fastest, fewest tokens).
@@ -48,10 +59,12 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
   "keep mining", "stop"
 - Camera & inventory: "turn left", "turn right", "turn around", "look up",
   "look down", "open inventory", "close inventory"
+- Saved Minecraft keybinds: Sprint = T; Hotbar slots 1-4 = 1-4, 5 = F,
+  6 = C, 7 = Mouse4 (back), 8 = Mouse5 (forward), 9 = R.
 
 
 5. INTERRUPTING OR STOPPING MID-TASK
 ------------------------------------
-- Press F8 (or tap the glass pill) while it is working to pause and add
-  instructions without forgetting your previous goal, or say "stop" / press Esc
-  to cancel immediately.
+- Press F8 while it is working to pause and add instructions without
+  forgetting your previous goal, or say "stop" / press Esc to cancel
+  immediately.
