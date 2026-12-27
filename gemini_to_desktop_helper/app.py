@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import ctypes
 import ctypes.wintypes as wintypes
 import math
@@ -118,6 +119,19 @@ _END_CONVERSATION_PHRASES = (
 )
 
 
+_LOG_PATH = Path(tempfile.gettempdir()) / "siri_agy_helper" / "glass_assistant.log"
+
+
+def _log_event(msg: str) -> None:
+    try:
+        _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%H:%M:%S")
+        with _LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _should_continue_conversation(
     reply: str,
     actions: list[dict],
@@ -232,6 +246,128 @@ def _mci_send(command: str) -> str:
     buf = ctypes.create_unicode_buffer(256)
     ctypes.windll.winmm.mciSendStringW(command, buf, 255, 0)
     return buf.value
+
+
+_GSMTC_HEADER = """
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+"""
+
+
+def _run_gsmtc_ps(body: str) -> list[str] | None:
+    try:
+        ps = _GSMTC_HEADER + "\n" + body
+        enc = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-EncodedCommand", enc],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            return None
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    except Exception:
+        return None
+
+
+def _gsmtc_pause_playing() -> list[str] | None:
+    """Pause any currently Playing GSMTC media sessions; returns paused app IDs, or None on error."""
+    body = """
+foreach ($s in $mgr.GetSessions()) {
+    $pb = $s.GetPlaybackInfo()
+    if ($pb.PlaybackStatus -eq 'Playing') {
+        $ok = Await ($s.TryPauseAsync()) ([bool])
+        if ($ok) { Write-Output $s.SourceAppUserModelId }
+    }
+}
+"""
+    return _run_gsmtc_ps(body)
+
+
+def _gsmtc_resume_sessions(app_ids: list[str]) -> bool:
+    """Resume only GSMTC sessions that we previously paused."""
+    if not app_ids:
+        return True
+    escaped = ", ".join("'" + aid.replace("'", "''") + "'" for aid in app_ids)
+    body = f"""
+$targets = @({escaped})
+foreach ($s in $mgr.GetSessions()) {{
+    if ($targets -contains $s.SourceAppUserModelId) {{
+        $pb = $s.GetPlaybackInfo()
+        if ($pb.PlaybackStatus -ne 'Playing') {{
+            $ok = Await ($s.TryPlayAsync()) ([bool])
+            if ($ok) {{ Write-Output $s.SourceAppUserModelId }}
+        }}
+    }}
+}}
+"""
+    out = _run_gsmtc_ps(body)
+    return out is not None
+
+
+def _mute_system_output(mute: bool) -> int | None:
+    """Mute or unmute default Windows audio output; returns previous mute state (0/1) or None."""
+    try:
+        import comtypes
+        from comtypes import CLSCTX_ALL, GUID, COMMETHOD, HRESULT
+        from ctypes import POINTER, c_float, c_int
+
+        class _IAudioEndpointVolume(comtypes.IUnknown):
+            _iid_ = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "RegisterControlChangeNotify", (["in"], ctypes.c_void_p, "pNotify")),
+                COMMETHOD([], HRESULT, "UnregisterControlChangeNotify", (["in"], ctypes.c_void_p, "pNotify")),
+                COMMETHOD([], HRESULT, "GetChannelCount", (["out"], POINTER(ctypes.c_uint), "pnChannelCount")),
+                COMMETHOD([], HRESULT, "SetMasterVolumeLevel", (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "SetMasterVolumeLevelScalar", (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], HRESULT, "GetMasterVolumeLevelScalar", (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], HRESULT, "SetChannelVolumeLevel", (["in"], ctypes.c_uint, "nChannel"), (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "SetChannelVolumeLevelScalar", (["in"], ctypes.c_uint, "nChannel"), (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], ctypes.c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], ctypes.c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], HRESULT, "SetMute", (["in"], c_int, "bMute"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(c_int), "pbMute")),
+            ]
+
+        class _IMMDevice(comtypes.IUnknown):
+            _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "Activate", (["in"], POINTER(GUID), "iid"), (["in"], ctypes.c_uint, "dwClsCtx"), (["in"], ctypes.c_void_p, "pActivationParams"), (["out"], POINTER(POINTER(comtypes.IUnknown)), "ppInterface")),
+            ]
+
+        class _IMMDeviceEnumerator(comtypes.IUnknown):
+            _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "EnumAudioEndpoints", (["in"], ctypes.c_uint, "dataFlow"), (["in"], ctypes.c_uint, "dwStateMask"), (["out"], POINTER(ctypes.c_void_p), "ppDevices")),
+                COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], ctypes.c_uint, "dataFlow"), (["in"], ctypes.c_uint, "role"), (["out"], POINTER(POINTER(_IMMDevice)), "ppEndpoint")),
+            ]
+
+        comtypes.CoInitialize()
+        try:
+            enum = comtypes.CoCreateInstance(
+                GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _IMMDeviceEnumerator, CLSCTX_ALL
+            )
+            dev = enum.GetDefaultAudioEndpoint(0, 1)
+            ep = dev.Activate(ctypes.byref(_IAudioEndpointVolume._iid_), CLSCTX_ALL, None).QueryInterface(
+                _IAudioEndpointVolume
+            )
+            prev = int(ep.GetMute())
+            ep.SetMute(1 if mute else 0, None)
+            return prev
+        finally:
+            comtypes.CoUninitialize()
+    except Exception:
+        return None
 
 
 def _ensure_single_instance() -> object | None:
@@ -594,6 +730,7 @@ class GoldenOverlayApp(tk.Tk):
         self._active_goal = ""
         self._active_plan = ""
         self._f8_was_down = False
+        self._last_f8_time = 0.0
         self._esc_was_down = False
         self._hwnd = 0
         self._last_external_hwnd: int | None = None
@@ -611,6 +748,7 @@ class GoldenOverlayApp(tk.Tk):
         self._cam_photo = None
         self._cam_preview_w = 220
         self._cam_preview_h = 165
+        self._paused_media_ids: list[str] = []
 
         self._setup_overlay()
         self._build_canvas()
@@ -926,6 +1064,7 @@ class GoldenOverlayApp(tk.Tk):
         elif not is_active and self._was_active:
             if self.camera_active:
                 self._stop_camera()
+            self._resume_media_on_orb()
             if self._anim_mode == "dot_fade_out":
                 self._anim_mode = "dot_fade_in"
             else:
@@ -1005,6 +1144,7 @@ class GoldenOverlayApp(tk.Tk):
         self.after(60, self._poll_hotkeys)
 
     def _cancel_active(self) -> None:
+        _log_event(f"conversation_end: reason=esc_cancel prev_state={self.state_mode}")
         self._interrupt_active = False
         self._cancel_event.set()
         release_all_holds()
@@ -1133,12 +1273,21 @@ class GoldenOverlayApp(tk.Tk):
         self.canvas.itemconfigure(self._cam_badge_dot, fill=dot_col)
         self.after(60, self._update_camera_preview)
 
+    def _resume_media_on_orb(self) -> None:
+        ids = self._paused_media_ids
+        if not ids:
+            return
+        self._paused_media_ids = []
+        _log_event(f"media_resuming: apps={ids!r}")
+        threading.Thread(target=_gsmtc_resume_sessions, args=(ids,), daemon=True).start()
+
     def _on_close(self) -> None:
         self.voice_mode_idx = 0
         self._cancel_event.set()
         release_all_holds()
         self._stop_listen_event.set()
         self._stop_camera()
+        self._resume_media_on_orb()
         self.speaker.stop()
         self.brain.close()
         if self._tray_icon is not None:
@@ -1225,6 +1374,7 @@ class GoldenOverlayApp(tk.Tk):
         return prev_goal, prev_plan
 
     def _finish_stop_command(self, user_text: str) -> None:
+        _log_event(f"conversation_end: reason=stop_command text={user_text!r}")
         self._interrupt_active = False
         self._cancel_event.set()
         release_all_holds()
@@ -1247,21 +1397,29 @@ class GoldenOverlayApp(tk.Tk):
         ).start()
 
     def toggle_listen(self) -> None:
+        now = time.monotonic()
+        if now - self._last_f8_time < 0.40:
+            _log_event(f"f8_debounced: dt={now - self._last_f8_time:.3f}s state={self.state_mode}")
+            return
+        self._last_f8_time = now
         release_all_holds()
         if self.state_mode == "listening":
+            _log_event("f8_pressed: stopping active listen")
             self._stop_listen_event.set()
             return
 
+        _log_event(f"f8_pressed: starting listen from state={self.state_mode}")
         prev_goal, prev_plan = self._pause_for_interrupt()
         self._manual_listen_pending = True
         self._stop_listen_event.set()
+        self.state_mode = "listening"
         threading.Thread(
             target=self._active_listen_and_handle,
             args=(prev_goal, prev_plan),
             daemon=True,
         ).start()
 
-    def _record_and_transcribe(self, max_wait_seconds: float = 6.0, quiet_fail: bool = False) -> str:
+    def _record_and_transcribe(self, max_wait_seconds: float = 10.0, quiet_fail: bool = False) -> str:
         self._stop_listen_event.clear()
         chunks: list[np.ndarray] = []
         speech_started = False
@@ -1269,6 +1427,9 @@ class GoldenOverlayApp(tk.Tk):
         waited_chunks = 0
         max_wait_chunks = int(max_wait_seconds * 10)
         max_total_chunks = 160
+        end_reason = "max_chunks"
+        ambient = 120.0
+        threshold = 240.0
 
         try:
             with sd.InputStream(
@@ -1277,15 +1438,20 @@ class GoldenOverlayApp(tk.Tk):
                 dtype="int16",
                 blocksize=BLOCK_SIZE,
             ) as stream:
+                # Discard first block so mechanical F8 key click does not skew ambient noise
+                stream.read(BLOCK_SIZE)
                 ambient_vals = []
                 for _ in range(2):
                     data, _ = stream.read(BLOCK_SIZE)
                     rms = float(np.sqrt(np.mean(data.astype(np.float32) ** 2)))
                     ambient_vals.append(rms)
-                ambient = max(120.0, float(np.mean(ambient_vals)))
-                threshold = max(240.0, min(1400.0, ambient * 2.1))
+                ambient = max(120.0, min(ambient_vals))
+                threshold = max(240.0, min(900.0, ambient * 2.1))
 
-                while not self._stop_listen_event.is_set() and len(chunks) < max_total_chunks:
+                while len(chunks) < max_total_chunks:
+                    if self._stop_listen_event.is_set():
+                        end_reason = "stopped_by_event"
+                        break
                     data, _ = stream.read(BLOCK_SIZE)
                     rms = float(np.sqrt(np.mean(data.astype(np.float32) ** 2)))
                     self.audio_level = min(1.0, max(0.0, (rms - ambient * 0.6) / 1800.0))
@@ -1301,32 +1467,48 @@ class GoldenOverlayApp(tk.Tk):
                                 chunks.pop(0)
                             waited_chunks += 1
                             if waited_chunks >= max_wait_chunks:
+                                end_reason = "silence_timeout"
                                 break
                     else:
                         chunks.append(data.copy())
                         if rms < threshold * 0.78:
                             silence_chunks += 1
                             if silence_chunks >= 7:
+                                end_reason = "speech_end"
                                 break
                         else:
                             silence_chunks = 0
         except Exception as exc:
             self.audio_level = 0.0
+            _log_event(f"record_end: reason=mic_error err={exc!r}")
             if not quiet_fail:
                 self._ui(lambda: self._show_toast("Microphone Error", str(exc)))
             return ""
 
         self.audio_level = 0.0
         if not speech_started or len(chunks) < 3:
+            _log_event(
+                f"record_end: reason={end_reason} speech_started={speech_started} "
+                f"waited_s={waited_chunks / 10:.1f} chunks={len(chunks)} ambient={ambient:.0f} thr={threshold:.0f}"
+            )
             return ""
 
         raw_bytes = np.concatenate(chunks, axis=0).tobytes()
         audio_data = sr.AudioData(raw_bytes, SAMPLE_RATE, 2)
         try:
-            return self.recognizer.recognize_google(audio_data).strip()
+            text = self.recognizer.recognize_google(audio_data).strip()
+            _log_event(
+                f"record_end: reason={end_reason} speech_started=True chunks={len(chunks)} "
+                f"ambient={ambient:.0f} thr={threshold:.0f} text={text!r}"
+            )
+            return text
         except sr.UnknownValueError:
+            _log_event(
+                f"record_end: reason=unknown_value chunks={len(chunks)} ambient={ambient:.0f} thr={threshold:.0f}"
+            )
             return ""
         except sr.RequestError as exc:
+            _log_event(f"record_end: reason=request_error err={exc!r}")
             if not quiet_fail:
                 self._ui(lambda: self._show_toast("Speech Error", str(exc)))
             return ""
@@ -1337,6 +1519,8 @@ class GoldenOverlayApp(tk.Tk):
         prev_plan: str = "",
         follow_up: bool = False,
     ) -> None:
+        user_text = ""
+        prev_mute = None
         try:
             with self._mic_lock:
                 self._manual_listen_pending = False
@@ -1345,12 +1529,36 @@ class GoldenOverlayApp(tk.Tk):
                     self._ui(lambda: self._set_status("listening", listen_lbl))
                 else:
                     self.state_mode = "listening"
-                wait_s = 7.5 if follow_up else 6.5
-                user_text = self._record_and_transcribe(max_wait_seconds=wait_s, quiet_fail=follow_up)
+                wait_s = 9.0 if follow_up else 10.0
+                if not follow_up:
+                    paused = _gsmtc_pause_playing()
+                    if paused is None:
+                        prev_mute = _mute_system_output(True)
+                        if prev_mute == 0:
+                            time.sleep(0.08)
+                        _log_event(f"media_pause_fallback_mute: muted={prev_mute == 0}")
+                    elif paused:
+                        for aid in paused:
+                            if aid not in self._paused_media_ids:
+                                self._paused_media_ids.append(aid)
+                        time.sleep(0.08)
+                        _log_event(f"media_paused: apps={paused!r}")
+                _log_event(f"listen_start: follow_up={follow_up} wait_s={wait_s} muted_bg={prev_mute == 0}")
+                deadline = time.monotonic() + wait_s
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining < 1.5:
+                        break
+                    user_text = self._record_and_transcribe(max_wait_seconds=remaining, quiet_fail=follow_up)
+                    if user_text or self._stop_listen_event.is_set() or self._cancel_event.is_set():
+                        break
         finally:
+            if prev_mute == 0:
+                _mute_system_output(False)
             self._manual_listen_pending = False
 
         if not user_text:
+            _log_event(f"conversation_end: reason=empty_or_silence follow_up={follow_up}")
             self._interrupt_active = False
             self.state_mode = "idle"
             if prev_goal:
@@ -1365,6 +1573,7 @@ class GoldenOverlayApp(tk.Tk):
 
         if _is_stop_command(user_text):
             if follow_up:
+                _log_event(f"conversation_end: reason=stop_command_followup text={user_text!r}")
                 self._interrupt_active = False
                 self.brain.clear_goal()
                 self._active_goal = ""
@@ -1620,6 +1829,10 @@ class GoldenOverlayApp(tk.Tk):
                 if not self._interrupt_active and not self._cancel_event.is_set():
                     self._active_listen_and_handle(follow_up=True)
             elif self.state_mode == "speaking":
+                _log_event(
+                    f"conversation_end: reason=reply_finished end_flag={end_conversation} "
+                    f"expect_reply={expect_reply} user={user_text!r}"
+                )
                 self.vision_active = False
                 self.state_mode = "idle"
 
