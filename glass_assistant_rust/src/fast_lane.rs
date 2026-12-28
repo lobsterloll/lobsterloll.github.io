@@ -1,4 +1,4 @@
-use crate::actions::open_target;
+use crate::actions::open_target_detailed;
 use crate::brain::BrainAction;
 use base64::Engine as _;
 use chrono::Local;
@@ -237,12 +237,21 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
 
     if matches!(
         cleaned.as_str(),
-        "resume" | "resume video" | "resume the video" | "unpause" | "play video" | "play the video"
+        "resume"
+            | "resume video"
+            | "resume the video"
+            | "unpause"
+            | "play video"
+            | "play the video"
+            | "play movie"
+            | "play the movie"
+            | "watch the movie"
+            | "watch movie"
     ) {
         gsmtc_control(false);
         return Some(FastOutcome::Reply {
-            text: "Resumed.".to_string(),
-            end_conversation: false,
+            text: "Enjoy.".to_string(),
+            end_conversation: true,
             expect_reply: false,
         });
     }
@@ -289,16 +298,30 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
             {
                 return None;
             }
-            let ok = open_target(target);
-            let msg = if ok {
-                format!("Opening {target}.")
+            let (ok, detail) = open_target_detailed(target);
+            if !ok {
+                return Some(FastOutcome::Reply {
+                    text: format!("{detail} Would you like me to open another app instead?"),
+                    end_conversation: false,
+                    expect_reply: true,
+                });
+            }
+            let is_game = matches!(target, "minecraft" | "roblox");
+            let msg = if is_game {
+                if detail.starts_with("Switched to") {
+                    format!("{detail}.")
+                } else {
+                    format!("Opening {target}.")
+                }
+            } else if detail.starts_with("Switched to") {
+                format!("{detail}. What would you like to do next?")
             } else {
-                format!("Couldn't open {target}.")
+                format!("Opening {target}. What would you like to do next?")
             };
             return Some(FastOutcome::Reply {
                 text: msg,
-                end_conversation: false,
-                expect_reply: false,
+                end_conversation: is_game,
+                expect_reply: !is_game,
             });
         }
     }

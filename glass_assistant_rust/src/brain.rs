@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -211,9 +211,17 @@ const RESPONSE_SCHEMA_JSON: &str = r#"{
       }
     },
     "reset_to_default": { "type": "boolean" },
-    "profile_action": { "type": "string" }
+    "profile_action": { "type": "string" },
+    "stay_awake": {
+      "type": "boolean",
+      "description": "True when the user likely needs more help (task partly done, error happened, mid-workflow like drawing/editing/coding/homework, or natural follow-up). False when the user wants to be left undisturbed (e.g. play the movie, resume video, play music, start game, bye/thanks) or is clearly done."
+    },
+    "stay_awake_reason": {
+      "type": "string",
+      "description": "Brief 3-8 word reason for stay_awake true or false."
+    }
   },
-  "required": ["reply", "actions", "done", "expect_reply", "end_conversation"]
+  "required": ["reply", "actions", "done", "expect_reply", "end_conversation", "stay_awake", "stay_awake_reason"]
 }"#;
 
 const SYSTEM_PROMPT: &str = r#"You are a friendly, fast desktop voice and computer-control assistant on Windows.
@@ -245,12 +253,15 @@ Camera, Vision, Pointing & Highlighting:
   - When the user is pointing at something ("what am I pointing at", "help me with this"), trace their pointing hand/finger to the object at the end of that line, answer about THAT object, and set "point_x_1000" and "point_y_1000" (0..1000) to the fingertip/target; otherwise -1.
   - When the user says "highlight this in <color>" or "make this glow <color>", set "highlight_add" to a JSON string '{"label":"<obj>","box_1000":[x0,y0,x1,y1],"color_rgb":[r,g,b]}'. When they say "clear highlight" or "remove highlight", set "highlight_clear" to "all".
 
-Multi-step tasks:
-- When a screen image is attached, inspect it carefully before acting.
+Multi-step tasks & Screen Vision:
+- When `Current live screen: @screen_N.jpg` or `Current live camera frame: @cam_frame.jpg` is provided, the user's request IS permission. NEVER claim you lack permission or cannot see the screen — call `read_file` on that exact filename (e.g. `screen_1.jpg` or `cam_frame.jpg`) in your working directory to inspect the image pixels before answering. Only if `[ScreenVision: OFF]` is shown, tell them screen vision is turned off.
 - Batch safe local sequences in one 'actions' array (e.g. click + type, or hold_start/keys + wait + release) instead of doing 1 tiny tap per turn.
 - If the task needs another step after these actions run, set "done": false and keep "goal_plan" concise. Set "done": true when finished or when no further action is needed.
+- Situational stay-awake ("stay_awake" + "stay_awake_reason"):
+  - Set "stay_awake": true when the user likely needs more help: task only partly done, an error occurred, they are mid-workflow (drawing, editing, coding, homework, browsing/research, camera/screen help), or a follow-up is natural. Briefly ask what they want next or if they need anything else.
+  - Set "stay_awake": false (and "end_conversation": true when stepping back) when the situation or their latest command clearly wants you to go back to the orb undisturbed: e.g. "play the movie", "resume video", "play music", "start the game", "bye", "thanks", "that's all", or a standalone finished one-shot.
 - Set "expect_reply": true if your reply asks a question or naturally invites a follow-up; false if finished.
-- Set "end_conversation": true (and "expect_reply": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "im done with you for now", "thats all thanks", "you can go now", "bye").
+- Set "end_conversation": true (and "expect_reply": false, "stay_awake": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "im done with you for now", "thats all thanks", "you can go now", "bye").
 
 Self-Editing UI Rules (CRITICAL):
 - The Rust core is FROZEN. The ONLY file you may ever edit is "ui.rhai" via "code_edits". NEVER emit edits for main.rs, brain.rs, voice.rs, camera.rs, actions.rs, fast_lane.rs, ui_script.rs, or any other file.
@@ -410,6 +421,10 @@ pub struct BrainReply {
     pub reset_to_default: bool,
     #[serde(default)]
     pub profile_action: String,
+    #[serde(default)]
+    pub stay_awake: bool,
+    #[serde(default)]
+    pub stay_awake_reason: String,
     #[serde(skip)]
     pub used_screen: bool,
 }
@@ -440,6 +455,8 @@ impl Default for BrainReply {
             code_edits: Vec::new(),
             reset_to_default: false,
             profile_action: String::new(),
+            stay_awake: false,
+            stay_awake_reason: String::new(),
             used_screen: false,
         }
     }
@@ -520,7 +537,7 @@ impl AntigravityBrain {
         let _ = fs::write(&schema_path, RESPONSE_SCHEMA_JSON);
         let _ = fs::write(
             &settings_path,
-            r#"{"permissions":{"allow":["read_url(*)"],"deny":["run_command(*)","write_to_file(*)","edit_file(*)"]}}"#,
+            r#"{"permissions":{"allow":["read_url(*)","read_file(*)"],"deny":["run_command(*)","write_to_file(*)","edit_file(*)"]}}"#,
         );
         Self {
             agy_path: find_agy_executable(),
@@ -616,7 +633,7 @@ impl AntigravityBrain {
         let init_prompt = format!(
             "{SYSTEM_PROMPT}\nSession initialized. Reply 'Ready' with empty actions and done=true."
         );
-        if Self::send_turn_on(&mut sess, &init_prompt).is_none() {
+        if Self::send_turn_on(&mut sess, &init_prompt, None).is_none() {
             let _ = sess.proc.kill();
             return false;
         }
@@ -624,7 +641,11 @@ impl AntigravityBrain {
         true
     }
 
-    fn send_turn_on(sess: &mut Session, prompt: &str) -> Option<BrainReply> {
+    fn send_turn_on(
+        sess: &mut Session,
+        prompt: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<BrainReply> {
         let safe = prompt.strip_prefix('/').unwrap_or(prompt);
         let msg = serde_json::json!({
             "event": "user",
@@ -636,11 +657,14 @@ impl AntigravityBrain {
 
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return None;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return None;
             }
-            let raw = match sess.rx.recv_timeout(rem.min(Duration::from_secs(1))) {
+            let raw = match sess.rx.recv_timeout(rem.min(Duration::from_millis(100))) {
                 Ok(Some(l)) => l,
                 Ok(None) => return None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -783,15 +807,37 @@ impl AntigravityBrain {
         screen_mode: ScreenMode,
         last_step_summary: &str,
         active_plan: &str,
+        prev_goal: &str,
+        prev_plan: &str,
         force_screen: bool,
         camera_active: bool,
         camera_frame_filename: Option<&str>,
         active_ui_src: &str,
         profiles_context: &str,
+        cancel: Option<&AtomicBool>,
     ) -> BrainReply {
         let now_str = Local::now().format("%I:%M %p").to_string();
         let cam_status = if camera_active { "ON" } else { "OFF" };
-        let mut prompt = format!("[{now_str}] [Camera: {cam_status}] User request: {user_text}");
+        let vis_status = match screen_mode {
+            ScreenMode::Auto => "AUTO",
+            ScreenMode::Always => "ALWAYS",
+            ScreenMode::Off => "OFF",
+        };
+        let mut prompt = if !prev_goal.is_empty() {
+            format!(
+                "[{now_str}] [Camera: {cam_status}] [ScreenVision: {vis_status}]\n\
+                 INTERRUPTED PREVIOUS COMMAND: {prev_goal}\n\
+                 Previous goal plan: {}\n\
+                 New user instruction (spoken after pressing F8 to interrupt): {user_text}\n\
+                 INSTRUCTIONS:\n\
+                 - If the user wants to stop/cancel, return empty actions, empty goal_plan, done=true, and confirm you stopped.\n\
+                 - If the user is adding to, modifying, or continuing the previous command, DO NOT FORGET the previous command — merge both into goal_plan and continue executing.\n\
+                 - Only drop the previous command if the user clearly asked for a completely unrelated task.",
+                if prev_plan.is_empty() { "In progress" } else { prev_plan }
+            )
+        } else {
+            format!("[{now_str}] [Camera: {cam_status}] [ScreenVision: {vis_status}] User request: {user_text}")
+        };
         if !profiles_context.is_empty() {
             prompt.push_str(&format!("\n{profiles_context}"));
         }
@@ -830,19 +876,50 @@ impl AntigravityBrain {
             }
         }
 
-        let want_screen =
-            camera_frame_filename.is_none() && (force_screen || needs_screenshot(user_text, screen_mode));
+        let want_screen = screen_mode != ScreenMode::Off
+            && (force_screen || needs_screenshot(user_text, screen_mode));
         let mut used_screen = false;
+        let mut screen_log_note = String::new();
         if want_screen {
             if let Some(filename) = self.capture_screenshot() {
+                let bytes = fs::metadata(self.runtime_dir.join(&filename))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 prompt.push_str(&format!("\nCurrent live screen: @{filename}"));
+                screen_log_note = format!("[Screen attached: {filename}, {bytes} bytes, via @filename + read_file]\n");
                 used_screen = true;
             }
+        }
+        if want_screen
+            || lower.contains("open")
+            || lower.contains("window")
+            || lower.contains("app")
+            || lower.contains("switch")
+        {
+            let wins = crate::actions::list_open_windows_summary();
+            if !wins.is_empty() {
+                prompt.push_str(&format!("\nCurrently open windows: {}", wins.join(", ")));
+            }
+        }
+
+        let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+        if is_cancelled() {
+            return BrainReply::default();
+        }
+
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.runtime_dir.join("brain_prompt.log"))
+        {
+            let _ = writeln!(f, "--- [{now_str}] ---\n{screen_log_note}{prompt}\n");
         }
 
         let mut guard = self.session.lock().unwrap();
         let mut out = if self.ensure_session_locked(&mut guard) {
-            guard.as_mut().and_then(|s| Self::send_turn_on(s, &prompt))
+            guard
+                .as_mut()
+                .and_then(|s| Self::send_turn_on(s, &prompt, cancel))
         } else {
             None
         };
@@ -850,8 +927,13 @@ impl AntigravityBrain {
             if let Some(mut s) = guard.take() {
                 let _ = s.proc.kill();
             }
+            if is_cancelled() {
+                return BrainReply::default();
+            }
             if self.ensure_session_locked(&mut guard) {
-                out = guard.as_mut().and_then(|s| Self::send_turn_on(s, &prompt));
+                out = guard
+                    .as_mut()
+                    .and_then(|s| Self::send_turn_on(s, &prompt, cancel));
             }
         }
         if let Some(s) = guard.as_ref() {

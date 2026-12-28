@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
@@ -13,7 +17,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
 
 const XBUTTON1: u32 = 0x0001;
@@ -363,10 +369,149 @@ pub fn drag_mouse(x_1000: i32, y_1000: i32, to_x_1000: i32, to_y_1000: i32, righ
     "Dragged".to_string()
 }
 
-pub fn open_target(target: &str) -> bool {
+fn get_process_exe_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        PathBuf::from(full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+    }
+}
+
+unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if tlen <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let exe = get_process_exe_name(pid);
+        if exe.contains("glass_assistant") {
+            return 1;
+        }
+        let list = &mut *(lparam as *mut Vec<(HWND, String, String)>);
+        list.push((hwnd, title, exe));
+        1
+    }
+}
+
+fn list_open_windows() -> Vec<(HWND, String, String)> {
+    let mut list: Vec<(HWND, String, String)> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_win_cb), &mut list as *mut _ as LPARAM);
+    }
+    list
+}
+
+pub fn list_open_windows_summary() -> Vec<String> {
+    let mut out = Vec::new();
+    for (_hwnd, title, exe) in list_open_windows() {
+        let entry = if exe.is_empty() {
+            title
+        } else {
+            format!("{title} ({exe})")
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_and_focus_window(target: &str) -> Option<String> {
+    let mut q = target.trim().to_lowercase();
+    for suffix in [" app", " window", " application"] {
+        if let Some(s) = q.strip_suffix(suffix) {
+            q = s.trim().to_string();
+        }
+    }
+    if q.is_empty() {
+        return None;
+    }
+    let exe_hint = match q.as_str() {
+        "chrome" | "google chrome" => "chrome.exe",
+        "edge" | "microsoft edge" => "msedge.exe",
+        "opera" | "opera gx" => "opera.exe",
+        "notepad" => "notepad.exe",
+        "calculator" | "calc" => "calc.exe",
+        "paint" | "ms paint" | "mspaint" | "mspaint.exe" => "mspaint.exe",
+        "vscode" | "vs code" | "visual studio code" => "code.exe",
+        "discord" => "discord.exe",
+        "spotify" => "spotify.exe",
+        "steam" => "steam.exe",
+        "explorer" | "file explorer" => "explorer.exe",
+        "terminal" | "command prompt" | "cmd" => "windowsterminal.exe",
+        "minecraft" => "javaw.exe",
+        _ => "",
+    };
+
+    for (hwnd, title, exe) in list_open_windows() {
+        let tl = title.to_lowercase();
+        let matched = if !exe_hint.is_empty() {
+            exe == exe_hint || (exe.is_empty() && tl.contains(&q))
+        } else {
+            tl.contains(&q) || (!exe.is_empty() && exe.contains(&q))
+        };
+        if matched {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return Some(format!("Switched to already-open {title}"));
+        }
+    }
+    None
+}
+
+pub fn open_target_detailed(target: &str) -> (bool, String) {
     let lower = target.trim().to_lowercase();
+    let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+    if !is_url {
+        if let Some(msg) = find_and_focus_window(target) {
+            return (true, msg);
+        }
+    }
+
+    let mut resolved_query = lower.clone();
+    if matches!(
+        lower.as_str(),
+        "paint" | "ms paint" | "microsoft paint" | "mspaint" | "mspaint.exe"
+    ) {
+        resolved_query = "paint".to_string();
+    }
+
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
-    let resolved: String = match lower.as_str() {
+    let resolved: String = match resolved_query.as_str() {
         "downloads" | "download" => format!("{user_profile}\\Downloads"),
         "documents" | "document" => format!("{user_profile}\\Documents"),
         "desktop" => format!("{user_profile}\\Desktop"),
@@ -375,7 +520,6 @@ pub fn open_target(target: &str) -> bool {
         "videos" => format!("{user_profile}\\Videos"),
         "notepad" => "notepad.exe".into(),
         "calculator" | "calc" => "calc.exe".into(),
-        "paint" => "mspaint.exe".into(),
         "command prompt" | "cmd" | "terminal" => "wt.exe".into(),
         "task manager" => "taskmgr.exe".into(),
         "settings" => "ms-settings:".into(),
@@ -387,15 +531,43 @@ pub fn open_target(target: &str) -> bool {
         "spotify" => "spotify:".into(),
         "steam" => "steam:".into(),
         _ => {
-            if lower.starts_with("http://") || lower.starts_with("https://") {
+            if is_url {
                 target.trim().to_string()
-            } else if let Some(lnk) = find_start_menu_lnk(&lower) {
+            } else if let Some(aumid) = find_start_app_aumid(&resolved_query) {
+                format!("shell:AppsFolder\\{aumid}")
+            } else if let Some(lnk) = find_start_menu_lnk(&resolved_query) {
                 lnk
             } else {
                 target.trim().to_string()
             }
         }
     };
+
+    if resolved.starts_with("shell:AppsFolder\\") {
+        if std::process::Command::new("explorer.exe")
+            .arg(&resolved)
+            .spawn()
+            .is_ok()
+        {
+            return verify_launched_window(target, 1200);
+        }
+        return (false, format!("Failed to open {target}."));
+    }
+
+    if resolved.to_lowercase().ends_with(".exe") {
+        if let Ok(mut child) = std::process::Command::new(&resolved).spawn() {
+            thread::sleep(Duration::from_millis(300));
+            if let Ok(Some(st)) = child.try_wait() {
+                if !st.success() {
+                    return (
+                        false,
+                        format!("Failed to open {target}: process exited with error."),
+                    );
+                }
+            }
+            return verify_launched_window(target, 900);
+        }
+    }
 
     let op = to_wide("open");
     let file = to_wide(&resolved);
@@ -409,7 +581,98 @@ pub fn open_target(target: &str) -> bool {
             1,
         ) as isize
     };
-    rc > 32
+    if rc > 32 {
+        if is_url || resolved.contains('\\') && !resolved.ends_with(".exe") {
+            (true, format!("Opened {target}"))
+        } else {
+            verify_launched_window(target, 900)
+        }
+    } else {
+        (false, format!("Could not open {target}"))
+    }
+}
+
+fn find_error_dialog_title() -> Option<String> {
+    for (_hwnd, title, exe) in list_open_windows() {
+        if matches!(
+            exe.as_str(),
+            "opera.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe"
+        ) {
+            continue;
+        }
+        let tl = title.to_lowercase();
+        if tl.contains("system error")
+            || tl.contains("application error")
+            || tl.contains("entry point not found")
+            || tl.contains("unable to locate component")
+            || tl.contains(".exe - ")
+        {
+            return Some(title);
+        }
+    }
+    None
+}
+
+fn verify_launched_window(target: &str, timeout_ms: u64) -> (bool, String) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if let Some(err) = find_error_dialog_title() {
+            return (false, format!("Failed to open {target}: error dialog '{err}' appeared."));
+        }
+        if let Some(msg) = find_and_focus_window(target) {
+            return (true, msg.replace("Switched to already-open", "Opened"));
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    if let Some(err) = find_error_dialog_title() {
+        return (false, format!("Failed to open {target}: error dialog '{err}' appeared."));
+    }
+    (false, format!("Failed to confirm {target} window opened."))
+}
+
+pub fn open_target(target: &str) -> bool {
+    open_target_detailed(target).0
+}
+
+fn find_start_app_aumid(query: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let items = val.as_array()?;
+    let q = query.trim().to_lowercase();
+    let mut substr_hit: Option<String> = None;
+    for item in items {
+        let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let app_id = item.get("AppID").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.is_empty() || app_id.is_empty() {
+            continue;
+        }
+        let nl = name.to_lowercase();
+        if nl == q {
+            return Some(app_id.to_string());
+        }
+        if substr_hit.is_none() && nl.contains(&q) {
+            substr_hit = Some(app_id.to_string());
+        }
+    }
+    substr_hit
 }
 
 fn find_start_menu_lnk(query: &str) -> Option<String> {
@@ -448,10 +711,7 @@ pub fn run_actions(actions: &[BrainAction], cancel: Option<&AtomicBool>) -> Vec<
             break;
         }
         let log = match a.kind.to_lowercase().as_str() {
-            "open" => {
-                let ok = open_target(&a.target);
-                if ok { format!("Opened {}", a.target) } else { format!("Failed {}", a.target) }
-            }
+            "open" => open_target_detailed(&a.target).1,
             "type" => type_text(&a.text, a.press_enter),
             "keys" => press_keys(&a.keys.join("+"), a.hold_seconds, cancel),
             "hold_start" => hold_start(&a.keys.join("+"), &a.mouse),

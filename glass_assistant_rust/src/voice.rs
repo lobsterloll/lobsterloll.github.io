@@ -121,7 +121,7 @@ pub fn record_phrase(
     let threshold = (ambient * 2.1).clamp(240.0, 900.0);
 
     let max_wait_chunks = (max_wait_s * 10.0) as usize;
-    let max_total_chunks = 160usize;
+    let max_total_chunks = 250usize;
     let mut chunks: Vec<Vec<i16>> = Vec::new();
     let mut speech_started = false;
     let mut silence_chunks = 0usize;
@@ -152,9 +152,9 @@ pub fn record_phrase(
             }
         } else {
             chunks.push(blk);
-            if rms < threshold * 0.78 {
+            if rms < threshold * 0.65 {
                 silence_chunks += 1;
-                if silence_chunks >= 7 {
+                if silence_chunks >= 18 {
                     break;
                 }
             } else {
@@ -251,15 +251,41 @@ if ($res -ne $null -and $res.Text) {{ Write-Output $res.Text }}
     if text.is_empty() { None } else { Some(text) }
 }
 
+fn transcribe_python_sr(pcm: &[u8]) -> Option<String> {
+    let pcm_path = std::env::temp_dir().join("glass_assistant_rust_stt.pcm");
+    fs::write(&pcm_path, pcm).ok()?;
+    let escaped = pcm_path.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'");
+    let py_code = format!(
+        "import speech_recognition as sr; \
+         raw = open('{escaped}', 'rb').read(); \
+         r = sr.Recognizer(); \
+         print(r.recognize_google(sr.AudioData(raw, 16000, 2)).strip())"
+    );
+    let out = Command::new("python")
+        .args(["-c", &py_code])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok();
+    let _ = fs::remove_file(&pcm_path);
+    let out = out?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 pub fn transcribe_google(samples: &[i16]) -> Option<String> {
     if samples.is_empty() {
         return None;
     }
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
     if let Some(key) = resolve_user_stt_key() {
-        let mut pcm = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            pcm.extend_from_slice(&s.to_le_bytes());
-        }
         let url = format!(
             "https://www.google.com/speech-api/v2/recognize?client=chromium&lang=en-US&key={key}"
         );
@@ -294,6 +320,9 @@ pub fn transcribe_google(samples: &[i16]) -> Option<String> {
                 }
             }
         }
+    }
+    if let Some(txt) = transcribe_python_sr(&pcm) {
+        return Some(txt);
     }
     transcribe_windows_offline(samples)
 }

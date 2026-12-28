@@ -17,7 +17,7 @@ use std::fs;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use tray::TrayIcon;
 use ui_script::{DrawCmd, UiConfig, UiProgram};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,18 +34,44 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, HTTRANSPARENT, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SetTimer, SetWindowDisplayAffinity, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, SystemParametersInfoW, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
 };
 
+fn query_overlay_work_area() -> (i32, i32, i32, i32) {
+    unsafe {
+        let scr_w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        let mut wa: RECT = std::mem::zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) != 0
+            && wa.right > wa.left
+            && wa.bottom > wa.top
+        {
+            let x = wa.left;
+            let y = wa.top;
+            let w = (wa.right - wa.left).max(640);
+            let mut h = (wa.bottom - wa.top).max(480);
+            // If taskbar is auto-hidden (work area == full monitor), keep 1px shorter so
+            // Windows Shell never classifies the topmost popup as fullscreen.
+            if x == 0 && y == 0 && w >= scr_w && h >= scr_h {
+                h = (scr_h - 1).max(480);
+            }
+            return (x, y, w, h);
+        }
+        (0, 0, scr_w, (scr_h - 1).max(480))
+    }
+}
+
 const TEXT_BOX_W: i32 = 480;
-const TEXT_BOX_H: i32 = 220;
+const TEXT_BOX_H: i32 = 520;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionMode {
@@ -130,6 +156,7 @@ fn apply_or_repair_ui_edits(
     screen_mode: ScreenMode,
     camera_active: bool,
     cam_file: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(UiProgram, String), String> {
     let mut current_edits = initial_edits.to_vec();
     let mut current_reply = initial_reply;
@@ -155,11 +182,14 @@ fn apply_or_repair_ui_edits(
                     screen_mode,
                     "",
                     "",
+                    "",
+                    "",
                     false,
                     camera_active,
                     cam_file,
                     base_ui_src,
                     "",
+                    cancel,
                 );
                 if retry.code_edits.is_empty() {
                     return Err(
@@ -180,14 +210,20 @@ struct SharedState {
     screen_mode: ScreenMode,
     title_text: String,
     display_text: String,
+    active_goal: String,
+    active_plan: String,
+    active_progress: String,
+    unfinished_goal: String,
+    unfinished_plan: String,
     text_dirty: bool,
     fade_at: Option<Instant>,
     post_speech_fade_ms: u64,
     pending_ui_src: Option<String>,
     current_ui_src: String,
     pending_save_profile: bool,
-    audio_level: AtomicU32,
-    stop_flag: AtomicBool,
+    audio_level: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    session_gen: Arc<AtomicU64>,
     paused_media_ids: Vec<String>,
     fallback_prev_mute: Option<i32>,
     brain: Arc<AntigravityBrain>,
@@ -203,14 +239,20 @@ impl SharedState {
             screen_mode: ScreenMode::Auto,
             title_text: String::new(),
             display_text: String::new(),
+            active_goal: String::new(),
+            active_plan: String::new(),
+            active_progress: String::new(),
+            unfinished_goal: String::new(),
+            unfinished_plan: String::new(),
             text_dirty: false,
             fade_at: None,
             post_speech_fade_ms: initial_prog.config.post_speech_fade_ms,
             pending_ui_src: None,
             current_ui_src: initial_prog.src,
             pending_save_profile: false,
-            audio_level: AtomicU32::new(0.0f32.to_bits()),
-            stop_flag: AtomicBool::new(false),
+            audio_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            session_gen: Arc::new(AtomicU64::new(0)),
             paused_media_ids: Vec::new(),
             fallback_prev_mute: None,
             brain: Arc::new(AntigravityBrain::new()),
@@ -230,7 +272,7 @@ fn detect_screen_mode_voice(text: &str) -> Option<(ScreenMode, &'static str)> {
     let cleaned = fast_lane::clean_phrase(text);
     if matches!(
         cleaned.as_str(),
-        "see my screen" | "watch my screen" | "vision on" | "allow screen" | "screen vision on"
+        "vision on" | "allow screen" | "screen vision on"
     ) {
         return Some((ScreenMode::Always, "Screen vision is on."));
     }
@@ -266,17 +308,38 @@ fn resume_media_on_orb(shared: &Arc<Mutex<SharedState>>) {
     }
 }
 
+fn is_undisturbed_media_intent(user_text: &str) -> bool {
+    let low = user_text.trim().to_lowercase();
+    const UNDISTURBED: &[&str] = &[
+        "play the movie",
+        "play movie",
+        "watch the movie",
+        "watch movie",
+        "resume the video",
+        "resume video",
+        "play the video",
+        "play video",
+        "play music",
+        "unpause",
+    ];
+    UNDISTURBED.iter().any(|p| low.contains(p))
+}
+
 fn should_continue_conversation(
     reply: &str,
     actions: &[brain::BrainAction],
     expect_reply: bool,
     user_text: &str,
     end_conversation: bool,
+    stay_awake: bool,
 ) -> bool {
     if end_conversation || fast_lane::is_end_intent(user_text) {
         return false;
     }
-    if expect_reply || reply.trim_end().ends_with('?') {
+    if !stay_awake && is_undisturbed_media_intent(user_text) {
+        return false;
+    }
+    if stay_awake || expect_reply || reply.trim_end().ends_with('?') {
         return true;
     }
     let low = reply.trim().to_lowercase();
@@ -286,13 +349,35 @@ fn should_continue_conversation(
     false
 }
 
-fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
-    let (brain, speaker, camera) = {
+fn is_stale_or_stopped(session_gen: &AtomicU64, my_gen: u64, my_stop: &AtomicBool) -> bool {
+    my_stop.load(Ordering::Relaxed) || session_gen.load(Ordering::SeqCst) != my_gen
+}
+
+fn clear_goal_state(shared: &Arc<Mutex<SharedState>>) {
+    let mut g = shared.lock().unwrap();
+    g.active_goal.clear();
+    g.active_plan.clear();
+    g.active_progress.clear();
+    g.unfinished_goal.clear();
+    g.unfinished_plan.clear();
+}
+
+fn run_conversation_loop(
+    shared: Arc<Mutex<SharedState>>,
+    my_gen: u64,
+    my_stop: Arc<AtomicBool>,
+    mut prev_goal: String,
+    mut prev_plan: String,
+    mut prev_progress: String,
+) {
+    let (brain, speaker, camera, audio_level, session_gen) = {
         let g = shared.lock().unwrap();
         (
             Arc::clone(&g.brain),
             Arc::clone(&g.speaker),
             Arc::clone(&g.camera),
+            Arc::clone(&g.audio_level),
+            Arc::clone(&g.session_gen),
         )
     };
 
@@ -322,11 +407,10 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             }
         }
         {
-            let mut g = shared.lock().unwrap();
-            if g.stop_flag.load(Ordering::Relaxed) {
-                g.mode = SessionMode::Idle;
+            if is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
                 return;
             }
+            let mut g = shared.lock().unwrap();
             g.mode = SessionMode::Listening;
             if !follow_up {
                 g.title_text = "Glass Assistant".to_string();
@@ -336,14 +420,7 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             }
         }
 
-        let (stop_ptr, lvl_ptr) = {
-            let g = shared.lock().unwrap();
-            (
-                &g.stop_flag as *const AtomicBool,
-                &g.audio_level as *const AtomicU32,
-            )
-        };
-        let wait_s = if follow_up { 9.0 } else { 10.0 };
+        let wait_s = if follow_up { 20.0 } else { 10.0 };
         let deadline = Instant::now() + Duration::from_secs_f32(wait_s);
         let mut user_text = String::new();
         loop {
@@ -351,17 +428,18 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             if rem < 1.5 {
                 break;
             }
-            let samples = unsafe { voice::record_phrase(&*stop_ptr, &*lvl_ptr, rem) };
-            let stopped = unsafe { (&*stop_ptr).load(Ordering::Relaxed) };
-            if stopped {
+            let samples = voice::record_phrase(&my_stop, &audio_level, rem);
+            if my_stop.load(Ordering::Relaxed) {
                 break;
             }
             if let Some(pcm) = samples {
                 if let Some(txt) = voice::transcribe_google(&pcm) {
                     user_text = txt;
-                    let mut g = shared.lock().unwrap();
-                    g.title_text = user_text.clone();
-                    g.text_dirty = true;
+                    if !is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+                        let mut g = shared.lock().unwrap();
+                        g.title_text = user_text.clone();
+                        g.text_dirty = true;
+                    }
                     break;
                 }
             } else {
@@ -369,69 +447,73 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             }
         }
 
-        if user_text.is_empty() || shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
-            apply_camera_privacy_on_idle(&camera);
-            let mut g = shared.lock().unwrap();
-            g.mode = SessionMode::Idle;
+        if user_text.is_empty() || is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+            if shared.lock().unwrap().session_gen.load(Ordering::SeqCst) == my_gen {
+                apply_camera_privacy_on_idle(&camera);
+                shared.lock().unwrap().mode = SessionMode::Idle;
+            }
             return;
         }
 
         let mut actions_taken = Vec::new();
-        let (reply, expect_reply, end_conv) =
+        let (reply, expect_reply, end_conv, stay_awake) =
             if let Some(outcome) = fast_lane::match_fast_lane(&user_text) {
                 match outcome {
                     FastOutcome::StopImmediate => {
                         actions::release_all_holds();
-                        apply_camera_privacy_on_idle(&camera);
-                        let mut g = shared.lock().unwrap();
-                        g.display_text = "Stopped.".to_string();
-                        g.text_dirty = true;
-                        g.mode = SessionMode::Idle;
+                        if shared.lock().unwrap().session_gen.load(Ordering::SeqCst) == my_gen {
+                            apply_camera_privacy_on_idle(&camera);
+                            let mut g = shared.lock().unwrap();
+                            g.display_text = "Stopped.".to_string();
+                            g.text_dirty = true;
+                            g.mode = SessionMode::Idle;
+                        }
                         return;
                     }
                     FastOutcome::Reply {
                         text,
                         end_conversation,
                         expect_reply,
-                    } => (text, expect_reply, end_conversation),
+                    } => (text, expect_reply, end_conversation, expect_reply && !end_conversation),
                     FastOutcome::Actions { text, actions } => {
-                        actions::run_actions(&actions, Some(unsafe { &*stop_ptr }));
+                        actions::run_actions(&actions, Some(&my_stop));
                         actions_taken = actions;
-                        (text, false, false)
+                        (text, false, false, false)
                     }
                 }
             } else if shared.lock().unwrap().pending_save_profile {
-                let (cur_src, stop_ref, lvl_ref) = {
+                let cur_src = {
                     let mut g = shared.lock().unwrap();
                     g.pending_save_profile = false;
-                    (
-                        g.current_ui_src.clone(),
-                        &g.stop_flag as *const AtomicBool,
-                        &g.audio_level as *const AtomicU32,
-                    )
+                    g.current_ui_src.clone()
                 };
                 if fast_lane::is_end_intent(&user_text) {
-                    ("Cancelled saving that profile.".to_string(), false, false)
+                    ("Cancelled saving that profile.".to_string(), false, false, false)
                 } else if let Some(base) =
-                    ensure_save_folder_interactive(&speaker, unsafe { &*stop_ref }, unsafe { &*lvl_ref })
+                    ensure_save_folder_interactive(&speaker, &my_stop, &audio_level)
                 {
                     match profiles::save_profile(&base, &user_text, &cur_src) {
-                        Ok(saved_name) => (format!("Saved profile as {saved_name}."), true, false),
-                        Err(e) => (format!("Could not save profile: {e}"), false, false),
+                        Ok(saved_name) => (format!("Saved profile as {saved_name}."), true, false, true),
+                        Err(e) => (format!("Could not save profile: {e}"), false, false, true),
                     }
                 } else {
-                    ("Cancelled — I didn't save that profile.".to_string(), false, false)
+                    ("Cancelled — I didn't save that profile.".to_string(), false, false, false)
                 }
             } else if let Some((new_mode, msg)) = detect_screen_mode_voice(&user_text) {
                 shared.lock().unwrap().screen_mode = new_mode;
-                (msg.to_string(), true, false)
+                (msg.to_string(), true, false, true)
             } else {
                 const MAX_AGENT_STEPS: usize = 8;
                 let screen_mode = shared.lock().unwrap().screen_mode;
                 let mut active_plan = String::new();
-                let mut last_step_summary = String::new();
+                let mut last_step_summary = std::mem::take(&mut prev_progress);
                 let mut force_screen = false;
-                let mut final_tuple = (String::from("Done."), false, false);
+                let mut final_tuple = (String::from("Done."), false, false, false);
+                let effective_goal = if !prev_goal.is_empty() {
+                    format!("{prev_goal}; {user_text}")
+                } else {
+                    user_text.clone()
+                };
 
                 if !camera.is_active() && brain::needs_camera_for_question(&user_text) {
                     let _ = camera.start();
@@ -439,11 +521,12 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                 }
 
                 for step in 0..MAX_AGENT_STEPS {
-                    if shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
+                    if is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
                         actions::release_all_holds();
-                        apply_camera_privacy_on_idle(&camera);
-                        let mut g = shared.lock().unwrap();
-                        g.mode = SessionMode::Idle;
+                        if shared.lock().unwrap().session_gen.load(Ordering::SeqCst) == my_gen {
+                            apply_camera_privacy_on_idle(&camera);
+                            shared.lock().unwrap().mode = SessionMode::Idle;
+                        }
                         return;
                     }
                     {
@@ -470,7 +553,8 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                     };
 
                     let (cur_ui_src, prof_ctx) = {
-                        let g = shared.lock().unwrap();
+                        let mut g = shared.lock().unwrap();
+                        g.active_goal = effective_goal.clone();
                         (g.current_ui_src.clone(), profiles::list_profiles_text())
                     };
                     let res = brain.ask(
@@ -478,12 +562,32 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                         screen_mode,
                         &last_step_summary,
                         &active_plan,
+                        &prev_goal,
+                        &prev_plan,
                         force_screen,
                         camera.is_active(),
                         cam_file,
                         &cur_ui_src,
                         &prof_ctx,
+                        Some(&my_stop),
                     );
+                    if is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+                        actions::release_all_holds();
+                        return;
+                    }
+                    prev_goal.clear();
+                    prev_plan.clear();
+                    {
+                        let mut g = shared.lock().unwrap();
+                        g.active_plan = res.goal_plan.clone();
+                        if res.done {
+                            g.unfinished_goal.clear();
+                            g.unfinished_plan.clear();
+                        } else {
+                            g.unfinished_goal = effective_goal.clone();
+                            g.unfinished_plan = res.goal_plan.clone();
+                        }
+                    }
 
                     if res.camera_on && !camera.is_active() {
                         let _ = camera.start();
@@ -514,12 +618,13 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                             screen_mode,
                             camera.is_active(),
                             cam_file,
+                            Some(&my_stop),
                         ) {
                             Ok((new_prog, repaired_reply)) => {
                                 if let Some(base) = ensure_save_folder_interactive(
                                     &speaker,
-                                    unsafe { &*stop_ptr },
-                                    unsafe { &*lvl_ptr },
+                                    &my_stop,
+                                    &audio_level,
                                 ) {
                                     let _ = profiles::save_working_customization(
                                         &base,
@@ -560,8 +665,8 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                                         force_expect_reply = true;
                                     } else if let Some(base) = ensure_save_folder_interactive(
                                         &speaker,
-                                        unsafe { &*stop_ptr },
-                                        unsafe { &*lvl_ptr },
+                                        &my_stop,
+                                        &audio_level,
                                     ) {
                                         let cur = shared.lock().unwrap().current_ui_src.clone();
                                         match profiles::save_profile(&base, &spec.name, &cur) {
@@ -592,14 +697,12 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                                     reply_text = profiles::list_profiles_text();
                                 }
                                 "move_save_dir" => {
-                                    unsafe {
-                                        speaker.speak_streamed(
-                                            "Where should I move your customizations? Please pick a folder.",
-                                            &*stop_ptr,
-                                            &*lvl_ptr,
-                                            |_| {},
-                                        );
-                                    }
+                                    speaker.speak_streamed(
+                                        "Where should I move your customizations? Please pick a folder.",
+                                        &my_stop,
+                                        &audio_level,
+                                        |_| {},
+                                    );
                                     if let Some(new_dir) = profiles::prompt_folder_picker(
                                         "Where should I move your customizations?",
                                     ) {
@@ -617,13 +720,26 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                     if !res.goal_plan.is_empty() {
                         active_plan = res.goal_plan.clone();
                     }
+                    let mut action_failed = false;
                     if !res.actions.is_empty() {
                         last_step_summary =
-                            actions::run_actions(&res.actions, Some(unsafe { &*stop_ptr })).join("; ");
+                            actions::run_actions(&res.actions, Some(&my_stop)).join("; ");
                         actions_taken.extend(res.actions.clone());
+                        action_failed = last_step_summary.contains("Failed")
+                            || last_step_summary.contains("Could not");
+                        let mut g = shared.lock().unwrap();
+                        if !g.active_progress.is_empty() {
+                            g.active_progress.push_str("; ");
+                        }
+                        g.active_progress.push_str(&last_step_summary);
                     }
-                    final_tuple = (reply_text, force_expect_reply, res.end_conversation);
-                    if res.done
+                    final_tuple = (
+                        reply_text,
+                        force_expect_reply,
+                        res.end_conversation,
+                        res.stay_awake || action_failed,
+                    );
+                    if (!action_failed && res.done)
                         || res.actions.is_empty()
                         || res.end_conversation
                         || step + 1 >= MAX_AGENT_STEPS
@@ -636,10 +752,11 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
                 final_tuple
             };
 
-        if shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
-            apply_camera_privacy_on_idle(&camera);
-            let mut g = shared.lock().unwrap();
-            g.mode = SessionMode::Idle;
+        if is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+            if shared.lock().unwrap().session_gen.load(Ordering::SeqCst) == my_gen {
+                apply_camera_privacy_on_idle(&camera);
+                shared.lock().unwrap().mode = SessionMode::Idle;
+            }
             return;
         }
 
@@ -652,28 +769,30 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             g.fade_at = None;
         }
 
-        unsafe {
-            speaker.speak_streamed(&reply, &*stop_ptr, &*lvl_ptr, |p| {
-                if words.is_empty() {
-                    return;
-                }
-                let count = ((p * words.len() as f32).ceil() as usize).clamp(1, words.len());
-                if count > last_count {
-                    last_count = count;
-                    let chunk = words[..count].join(" ");
-                    let mut g = shared.lock().unwrap();
-                    g.display_text = chunk;
-                    g.text_dirty = true;
-                }
-            });
-        }
+        speaker.speak_streamed(&reply, &my_stop, &audio_level, |p| {
+            if is_stale_or_stopped(&session_gen, my_gen, &my_stop) || words.is_empty() {
+                return;
+            }
+            let count = ((p * words.len() as f32).ceil() as usize).clamp(1, words.len());
+            if count > last_count {
+                last_count = count;
+                let chunk = words[..count].join(" ");
+                let mut g = shared.lock().unwrap();
+                g.display_text = chunk;
+                g.text_dirty = true;
+            }
+        });
 
         {
             let mut g = shared.lock().unwrap();
-            if g.stop_flag.load(Ordering::Relaxed) {
-                drop(g);
-                apply_camera_privacy_on_idle(&camera);
-                shared.lock().unwrap().mode = SessionMode::Idle;
+            if my_stop.load(Ordering::Relaxed)
+                || g.session_gen.load(Ordering::SeqCst) != my_gen
+            {
+                if g.session_gen.load(Ordering::SeqCst) == my_gen {
+                    drop(g);
+                    apply_camera_privacy_on_idle(&camera);
+                    shared.lock().unwrap().mode = SessionMode::Idle;
+                }
                 return;
             }
             g.display_text = reply.clone();
@@ -681,12 +800,20 @@ fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
             g.fade_at = Some(Instant::now() + Duration::from_millis(g.post_speech_fade_ms));
         }
 
-        if should_continue_conversation(&reply, &actions_taken, expect_reply, &user_text, end_conv) {
+        if should_continue_conversation(
+            &reply,
+            &actions_taken,
+            expect_reply,
+            &user_text,
+            end_conv,
+            stay_awake,
+        ) {
             follow_up = true;
             thread::sleep(Duration::from_millis(250));
             continue;
         }
         apply_camera_privacy_on_idle(&camera);
+        clear_goal_state(&shared);
         let mut g = shared.lock().unwrap();
         g.mode = SessionMode::Idle;
         return;
@@ -812,32 +939,35 @@ impl TextRasterizer {
         }
     }
 
-    fn rasterize_mask(&self, text: &str) -> Vec<u8> {
+    fn rasterize_mask(&self, text: &str) -> (Vec<u8>, i32) {
         let total = (TEXT_BOX_W * TEXT_BOX_H) as usize;
         unsafe {
             std::ptr::write_bytes(self.bits, 0, total * 4);
-            if !text.is_empty() {
-                let mut wide: Vec<u16> = text.encode_utf16().collect();
-                let mut rc = RECT {
-                    left: 2,
-                    top: 2,
-                    right: TEXT_BOX_W - 2,
-                    bottom: TEXT_BOX_H - 2,
-                };
-                DrawTextW(
-                    self.hdc,
-                    wide.as_mut_ptr(),
-                    wide.len() as i32,
-                    &mut rc,
-                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
-                );
+            if text.is_empty() {
+                return (Vec::new(), 0);
             }
-            let raw = std::slice::from_raw_parts(self.bits, total * 4);
-            let mut mask = Vec::with_capacity(total);
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut rc = RECT {
+                left: 2,
+                top: 2,
+                right: TEXT_BOX_W - 2,
+                bottom: TEXT_BOX_H - 2,
+            };
+            let drawn_h = DrawTextW(
+                self.hdc,
+                wide.as_mut_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            let used_h = (drawn_h + 4).clamp(1, TEXT_BOX_H);
+            let used_px = (used_h * TEXT_BOX_W) as usize;
+            let raw = std::slice::from_raw_parts(self.bits, used_px * 4);
+            let mut mask = Vec::with_capacity(used_px);
             for px in raw.chunks_exact(4) {
                 mask.push(px[0].max(px[1]).max(px[2]));
             }
-            mask
+            (mask, used_h)
         }
     }
 
@@ -857,8 +987,11 @@ impl TextRasterizer {
 
 struct OverlayState {
     hwnd: HWND,
+    win_x: i32,
+    win_y: i32,
     w: i32,
     h: i32,
+    last_workarea_check: Instant,
     sw: i32,
     sh: i32,
     hdc_scr: HDC,
@@ -883,11 +1016,14 @@ struct OverlayState {
     phase: f32,
     display_level: f32,
     f8_was_down: bool,
+    esc_was_down: bool,
     last_f8_time: Instant,
     raster: TextRasterizer,
     title_raster: TextRasterizer,
     title_mask: Vec<u8>,
+    title_h: i32,
     text_mask: Vec<u8>,
+    text_h: i32,
     title_rgb: [u8; 3],
     text_rgb: [u8; 3],
     shadow_rgb: [u8; 3],
@@ -1066,7 +1202,7 @@ fn build_glow_buffers(
 }
 
 impl OverlayState {
-    fn new(hwnd: HWND, w: i32, h: i32, shared: Arc<Mutex<SharedState>>) -> Self {
+    fn new(hwnd: HWND, win_x: i32, win_y: i32, w: i32, h: i32, shared: Arc<Mutex<SharedState>>) -> Self {
         let ui_prog = load_ui_program();
         let cfg = ui_prog.config.clone();
         let sw = (w / 2).max(2);
@@ -1101,8 +1237,11 @@ impl OverlayState {
 
             let mut st = Self {
                 hwnd,
+                win_x,
+                win_y,
                 w,
                 h,
+                last_workarea_check: Instant::now(),
                 sw,
                 sh,
                 hdc_scr,
@@ -1127,11 +1266,14 @@ impl OverlayState {
                 phase: 0.0,
                 display_level: 0.0,
                 f8_was_down: false,
+                esc_was_down: false,
                 last_f8_time: Instant::now(),
                 raster,
                 title_raster,
                 title_mask: Vec::new(),
+                title_h: 0,
                 text_mask: Vec::new(),
+                text_h: 0,
                 title_rgb: [255, 217, 102],
                 text_rgb: cfg.text_light_rgb,
                 shadow_rgb: [17, 15, 12],
@@ -1149,7 +1291,7 @@ impl OverlayState {
 
     fn push_layered(&mut self, global_alpha: f32) {
         let alpha = (global_alpha * 255.0).round().clamp(0.0, 255.0) as i32;
-        let pt_dst = POINT { x: 0, y: 0 };
+        let pt_dst = POINT { x: self.win_x, y: self.win_y };
         let sz = SIZE { cx: self.w, cy: self.h };
         let pt_src = POINT { x: 0, y: 0 };
         let bf = BLENDFUNCTION {
@@ -1180,6 +1322,65 @@ impl OverlayState {
         }
         self.current_alpha = alpha;
         self.push_layered(intensity);
+    }
+
+    fn sync_work_area(&mut self) {
+        let (nx, ny, nw, nh) = query_overlay_work_area();
+        if (nx, ny, nw, nh) == (self.win_x, self.win_y, self.w, self.h) {
+            return;
+        }
+        self.win_x = nx;
+        self.win_y = ny;
+        if (nw, nh) != (self.w, self.h) {
+            self.w = nw;
+            self.h = nh;
+            self.sw = (nw / 2).max(2);
+            self.sh = (nh / 2).max(2);
+            let full_len = (nw * nh * 4) as usize;
+            unsafe {
+                SelectObject(self.hdc_mem, self.old_bmp);
+                if !self.hbmp.is_null() {
+                    DeleteObject(self.hbmp as HGDIOBJ);
+                }
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: nw,
+                    biHeight: -nh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let mut bits: *mut c_void = null_mut();
+                self.hbmp =
+                    CreateDIBSection(self.hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                self.old_bmp = SelectObject(self.hdc_mem, self.hbmp as HGDIOBJ);
+                self.bits = bits as *mut u8;
+            }
+            let (half_alpha_f, half_prog, partial_half, full_buf) =
+                build_glow_buffers(self.w, self.h, self.sw, self.sh, &self.cfg);
+            self.half_alpha_f = half_alpha_f;
+            self.half_prog = half_prog;
+            self.partial_half = partial_half;
+            self.full_buf = full_buf;
+            self.dot_buf = build_dot_buffer(self.w, self.h, &self.cfg);
+            self.partial_buf = vec![0u8; full_len];
+            self.comp_buf = vec![0u8; full_len];
+        }
+        self.buf_kind = BufKind::None;
+        self.current_alpha = -1;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                nx,
+                ny,
+                nw,
+                nh,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
     }
 
     fn apply_new_ui_config(&mut self, new_cfg: UiConfig) {
@@ -1400,14 +1601,23 @@ impl OverlayState {
         self.push_intensity(intensity);
     }
 
-    fn draw_text_mask_onto(&mut self, mask: &[u8], ox: i32, oy: i32, rgb: [u8; 3], text_alpha: f32) {
-        if text_alpha <= 0.01 || mask.is_empty() {
+    fn draw_text_mask_onto(
+        &mut self,
+        mask: &[u8],
+        mask_h: i32,
+        ox: i32,
+        oy: i32,
+        rgb: [u8; 3],
+        text_alpha: f32,
+    ) {
+        if text_alpha <= 0.01 || mask.is_empty() || mask_h <= 0 {
             return;
         }
+        let rows = mask_h.min((mask.len() as i32) / TEXT_BOX_W);
         let [sr, sg, sb] = self.shadow_rgb;
         let [tr, tg, tb] = rgb;
         for (dx, dy, s_mul) in [(2, 2, 0.28f32), (1, 1, 0.55f32)] {
-            for ty in 0..TEXT_BOX_H {
+            for ty in 0..rows {
                 let sy = oy + ty + dy;
                 if sy < 0 || sy >= self.h {
                     continue;
@@ -1431,7 +1641,7 @@ impl OverlayState {
                 }
             }
         }
-        for ty in 0..TEXT_BOX_H {
+        for ty in 0..rows {
             let sy = oy + ty;
             if sy < 0 || sy >= self.h {
                 continue;
@@ -1469,9 +1679,12 @@ impl OverlayState {
         let oy = self.cfg.toast_y;
         let title_m = std::mem::take(&mut self.title_mask);
         let body_m = std::mem::take(&mut self.text_mask);
-        self.draw_text_mask_onto(&title_m, ox, oy, self.title_rgb, text_alpha);
-        let body_y = oy + self.cfg.toast_size + 6;
-        self.draw_text_mask_onto(&body_m, ox, body_y, self.text_rgb, text_alpha);
+        let th = self.title_h;
+        let bh = self.text_h;
+        self.draw_text_mask_onto(&title_m, th, ox, oy, self.title_rgb, text_alpha);
+        let gap = if th > 0 { 6 } else { 0 };
+        let body_y = oy + th + gap;
+        self.draw_text_mask_onto(&body_m, bh, ox, body_y, self.text_rgb, text_alpha);
         self.title_mask = title_m;
         self.text_mask = body_m;
 
@@ -1529,26 +1742,73 @@ impl OverlayState {
     }
 
     fn toggle_listen_or_interrupt(&mut self) {
-        let is_currently_idle = {
-            let g = self.shared.lock().unwrap();
-            g.mode == SessionMode::Idle
-        };
-        if is_currently_idle {
-            {
-                let mut g = self.shared.lock().unwrap();
-                g.stop_flag.store(false, Ordering::Relaxed);
-                g.mode = SessionMode::Listening;
-                g.title_text.clear();
-                g.display_text.clear();
-                g.text_dirty = false;
-                g.fade_at = None;
-            }
-            let sh_cl = Arc::clone(&self.shared);
-            thread::spawn(move || run_conversation_loop(sh_cl));
-        } else {
-            actions::release_all_holds();
+        actions::release_all_holds();
+        let cur_mode = { self.shared.lock().unwrap().mode };
+        if cur_mode == SessionMode::Listening {
             let g = self.shared.lock().unwrap();
             g.stop_flag.store(true, Ordering::Relaxed);
+            g.session_gen.fetch_add(1, Ordering::SeqCst);
+            drop(g);
+            clear_goal_state(&self.shared);
+            return;
+        }
+        let (new_gen, new_stop, prev_goal, prev_plan, prev_prog) = {
+            let mut g = self.shared.lock().unwrap();
+            let was_working = cur_mode == SessionMode::Thinking || cur_mode == SessionMode::Speaking;
+            let pg = if was_working {
+                if !g.active_goal.is_empty() {
+                    g.active_goal.clone()
+                } else {
+                    g.unfinished_goal.clone()
+                }
+            } else {
+                g.unfinished_goal.clone()
+            };
+            let pp = if was_working {
+                if !g.active_plan.is_empty() {
+                    g.active_plan.clone()
+                } else {
+                    g.unfinished_plan.clone()
+                }
+            } else {
+                g.unfinished_plan.clone()
+            };
+            let pprog = if was_working {
+                g.active_progress.clone()
+            } else {
+                String::new()
+            };
+            g.stop_flag.store(true, Ordering::Relaxed);
+            let next_gen = g.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let st = Arc::new(AtomicBool::new(false));
+            g.stop_flag = Arc::clone(&st);
+            g.mode = SessionMode::Listening;
+            g.title_text = "Glass Assistant".to_string();
+            g.display_text = if pg.is_empty() {
+                "Listening...".to_string()
+            } else {
+                "Listening... (add or say \"stop\")".to_string()
+            };
+            g.text_dirty = true;
+            g.fade_at = None;
+            (next_gen, st, pg, pp, pprog)
+        };
+        let sh_cl = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            run_conversation_loop(sh_cl, new_gen, new_stop, prev_goal, prev_plan, prev_prog)
+        });
+    }
+
+    fn stop_active_session(&mut self) {
+        actions::release_all_holds();
+        clear_goal_state(&self.shared);
+        let mut g = self.shared.lock().unwrap();
+        g.stop_flag.store(true, Ordering::Relaxed);
+        g.session_gen.fetch_add(1, Ordering::SeqCst);
+        if g.mode != SessionMode::Idle {
+            g.display_text = "Stopped.".to_string();
+            g.text_dirty = true;
+            g.mode = SessionMode::Idle;
         }
     }
 
@@ -1573,98 +1833,69 @@ impl OverlayState {
                     ScreenMode::Off => ScreenMode::Auto,
                 };
             }
-            tray::ID_TRAY_STOP => {
-                actions::release_all_holds();
-                let g = self.shared.lock().unwrap();
-                g.stop_flag.store(true, Ordering::Relaxed);
-            }
+            tray::ID_TRAY_STOP => self.stop_active_session(),
             tray::ID_TRAY_SAVE_PROFILE => {
                 let sh = Arc::clone(&self.shared);
                 thread::spawn(move || {
-                    let (sp, cur_src, stop_ptr, lvl_ptr) = {
+                    let (sp, cur_src, stop_arc, lvl_arc) = {
                         let g = sh.lock().unwrap();
                         (
                             Arc::clone(&g.speaker),
                             g.current_ui_src.clone(),
-                            &g.stop_flag as *const AtomicBool as usize,
-                            &g.audio_level as *const AtomicU32 as usize,
+                            Arc::clone(&g.stop_flag),
+                            Arc::clone(&g.audio_level),
                         )
                     };
-                    unsafe {
-                        let Some(base) = ensure_save_folder_interactive(
-                            &sp,
-                            &*(stop_ptr as *const AtomicBool),
-                            &*(lvl_ptr as *const AtomicU32),
-                        ) else {
-                            return;
-                        };
-                        let msg = match profiles::save_profile(&base, "", &cur_src) {
-                            Ok(n) => format!("Saved profile as {n}."),
-                            Err(e) => format!("Could not save profile: {e}"),
-                        };
-                        sp.speak_streamed(
-                            &msg,
-                            &*(stop_ptr as *const AtomicBool),
-                            &*(lvl_ptr as *const AtomicU32),
-                            |_| {},
-                        );
-                    }
+                    let Some(base) = ensure_save_folder_interactive(&sp, &stop_arc, &lvl_arc) else {
+                        return;
+                    };
+                    let msg = match profiles::save_profile(&base, "", &cur_src) {
+                        Ok(n) => format!("Saved profile as {n}."),
+                        Err(e) => format!("Could not save profile: {e}"),
+                    };
+                    sp.speak_streamed(&msg, &stop_arc, &lvl_arc, |_| {});
                 });
             }
             tray::ID_TRAY_LIST_PROFILES => {
                 let sh = Arc::clone(&self.shared);
                 thread::spawn(move || {
-                    let (sp, stop_ptr, lvl_ptr) = {
+                    let (sp, stop_arc, lvl_arc) = {
                         let g = sh.lock().unwrap();
                         (
                             Arc::clone(&g.speaker),
-                            &g.stop_flag as *const AtomicBool as usize,
-                            &g.audio_level as *const AtomicU32 as usize,
+                            Arc::clone(&g.stop_flag),
+                            Arc::clone(&g.audio_level),
                         )
                     };
                     let msg = profiles::list_profiles_text();
-                    unsafe {
-                        sp.speak_streamed(
-                            &msg,
-                            &*(stop_ptr as *const AtomicBool),
-                            &*(lvl_ptr as *const AtomicU32),
-                            |_| {},
-                        );
-                    }
+                    sp.speak_streamed(&msg, &stop_arc, &lvl_arc, |_| {});
                 });
             }
             tray::ID_TRAY_MOVE_SAVE_DIR => {
                 let sh = Arc::clone(&self.shared);
                 thread::spawn(move || {
-                    let (sp, stop_ptr, lvl_ptr) = {
+                    let (sp, stop_arc, lvl_arc) = {
                         let g = sh.lock().unwrap();
                         (
                             Arc::clone(&g.speaker),
-                            &g.stop_flag as *const AtomicBool as usize,
-                            &g.audio_level as *const AtomicU32 as usize,
+                            Arc::clone(&g.stop_flag),
+                            Arc::clone(&g.audio_level),
                         )
                     };
-                    unsafe {
-                        sp.speak_streamed(
-                            "Where should I move your customizations? Please pick a folder.",
-                            &*(stop_ptr as *const AtomicBool),
-                            &*(lvl_ptr as *const AtomicU32),
-                            |_| {},
-                        );
-                        let msg = if let Some(new_dir) = profiles::prompt_folder_picker(
-                            "Where should I move your customizations?",
-                        ) {
-                            profiles::move_save_location(&new_dir).unwrap_or_else(|e| e)
-                        } else {
-                            "Cancelled — kept your current save location.".to_string()
-                        };
-                        sp.speak_streamed(
-                            &msg,
-                            &*(stop_ptr as *const AtomicBool),
-                            &*(lvl_ptr as *const AtomicU32),
-                            |_| {},
-                        );
-                    }
+                    sp.speak_streamed(
+                        "Where should I move your customizations? Please pick a folder.",
+                        &stop_arc,
+                        &lvl_arc,
+                        |_| {},
+                    );
+                    let msg = if let Some(new_dir) = profiles::prompt_folder_picker(
+                        "Where should I move your customizations?",
+                    ) {
+                        profiles::move_save_location(&new_dir).unwrap_or_else(|e| e)
+                    } else {
+                        "Cancelled — kept your current save location.".to_string()
+                    };
+                    sp.speak_streamed(&msg, &stop_arc, &lvl_arc, |_| {});
                 });
             }
             tray::ID_TRAY_RESET_DEFAULT => {
@@ -1681,12 +1912,25 @@ impl OverlayState {
     }
 
     fn tick(&mut self) {
+        if self.last_workarea_check.elapsed() >= Duration::from_secs(2) {
+            self.last_workarea_check = Instant::now();
+            self.sync_work_area();
+        }
         let f8_down = unsafe { (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0 };
         if f8_down && !self.f8_was_down && self.last_f8_time.elapsed().as_secs_f32() >= 0.35 {
             self.last_f8_time = Instant::now();
             self.toggle_listen_or_interrupt();
         }
         self.f8_was_down = f8_down;
+
+        let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 };
+        if esc_down && !self.esc_was_down {
+            let is_active_now = self.shared.lock().unwrap().mode != SessionMode::Idle;
+            if is_active_now {
+                self.stop_active_session();
+            }
+        }
+        self.esc_was_down = esc_down;
 
         let pending_src = {
             let mut g = self.shared.lock().unwrap();
@@ -1743,24 +1987,19 @@ impl OverlayState {
                         self.ui_prog = def;
                         self.apply_new_ui_config(cfg);
                     }
-                    let (sp, stop_b, lvl_b) = {
+                    let (sp, stop_arc, lvl_arc) = {
                         let g = self.shared.lock().unwrap();
                         (
                             Arc::clone(&g.speaker),
-                            &g.stop_flag as *const AtomicBool as usize,
-                            &g.audio_level as *const AtomicU32 as usize,
+                            Arc::clone(&g.stop_flag),
+                            Arc::clone(&g.audio_level),
                         )
                     };
-                    thread::spawn(move || unsafe {
+                    thread::spawn(move || {
                         let msg = format!(
                             "The UI script hit a runtime error, so I restored the previous UI. {err_msg}"
                         );
-                        sp.speak_streamed(
-                            &msg,
-                            &*(stop_b as *const AtomicBool),
-                            &*(lvl_b as *const AtomicU32),
-                            |_| {},
-                        );
+                        sp.speak_streamed(&msg, &stop_arc, &lvl_arc, |_| {});
                     });
                 }
             }
@@ -1784,7 +2023,9 @@ impl OverlayState {
         let is_active = mode != SessionMode::Idle;
         if is_active && !self.was_active {
             self.title_mask.clear();
+            self.title_h = 0;
             self.text_mask.clear();
+            self.text_h = 0;
             match self.anim_mode {
                 AnimMode::Idle => {
                     self.anim_mode = AnimMode::DotFadeOut;
@@ -1810,8 +2051,12 @@ impl OverlayState {
             if self.text_mask.is_empty() && (!txt.is_empty() || !tt.is_empty()) {
                 self.refresh_text_colors();
             }
-            self.title_mask = self.title_raster.rasterize_mask(&tt);
-            self.text_mask = self.raster.rasterize_mask(&txt);
+            let (tm, th) = self.title_raster.rasterize_mask(&tt);
+            let (bm, bh) = self.raster.rasterize_mask(&txt);
+            self.title_mask = tm;
+            self.title_h = th;
+            self.text_mask = bm;
+            self.text_h = bh;
         }
 
         let post_fade_alpha = if let Some(deadline) = fade_at {
@@ -1864,7 +2109,9 @@ impl OverlayState {
                     self.set_wrap_progress(eased, 0.85, eased * post_fade_alpha);
                 } else {
                     self.title_mask.clear();
+                    self.title_h = 0;
                     self.text_mask.clear();
+                    self.text_h = 0;
                     self.set_dot_intensity(0.0);
                     self.anim_mode = AnimMode::DotFadeIn;
                     self.anim_t = 0.0;
@@ -1935,6 +2182,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    (*STATE_PTR).sync_work_area();
+                }
+            }
+            0
+        }
         WM_DESTROY => {
             actions::release_all_holds();
             unsafe {
@@ -1977,8 +2232,7 @@ fn main() {
         };
         RegisterClassW(&wc);
 
-        let w = GetSystemMetrics(SM_CXSCREEN).max(640);
-        let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        let (wx, wy, w, h) = query_overlay_work_area();
         let ex_style =
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let hwnd = CreateWindowExW(
@@ -1986,8 +2240,8 @@ fn main() {
             cls_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE,
-            0,
-            0,
+            wx,
+            wy,
             w,
             h,
             null_mut(),
@@ -2000,7 +2254,7 @@ fn main() {
         }
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
-        let state = Box::new(OverlayState::new(hwnd, w, h, shared));
+        let state = Box::new(OverlayState::new(hwnd, wx, wy, w, h, shared));
         STATE_PTR = Box::into_raw(state);
         SetTimer(hwnd, 1, 33, None);
 
@@ -2033,13 +2287,13 @@ mod tests {
 
         // 2. Brain check (gemini-4-hydrogen-low via agy.exe)
         let b = AntigravityBrain::new();
-        let res = b.ask("What is 12 times 5?", ScreenMode::Off, "", "", false, false, None, "", "");
+        let res = b.ask("What is 12 times 5?", ScreenMode::Off, "", "", "", "", false, false, None, "", "", None);
         assert!(
             res.reply.contains("60") || res.reply.to_lowercase().contains("sixty"),
             "{}",
             res.reply
         );
-        let res_end = b.ask("im done with you for now", ScreenMode::Off, "", "", false, false, None, "", "");
+        let res_end = b.ask("im done with you for now", ScreenMode::Off, "", "", "", "", false, false, None, "", "", None);
         assert!(res_end.end_conversation, "{res_end:?}");
         b.close();
 
@@ -2129,18 +2383,29 @@ mod tests {
 
         let b = AntigravityBrain::new();
         let screen_res = b.ask(
-            "What is visible on my screen right now? Answer briefly.",
-            ScreenMode::Always,
+            "Look at the attached screenshot image itself and describe two specific visual things or text visible on screen (not just the window titles).",
+            ScreenMode::Auto,
             "",
             "",
-            true,
+            "",
+            "",
             false,
+            true,
+            Some("cam_frame.jpg"),
+            "",
+            "",
             None,
-            "",
-            "",
         );
-        assert!(screen_res.used_screen, "screenshot should have been captured");
+        println!("LIVE SCREEN REPLY: {}", screen_res.reply);
+        assert!(screen_res.used_screen, "screenshot must still be captured even when camera is ON");
         assert!(!screen_res.reply.trim().is_empty(), "empty screen reply");
+        assert!(
+            !screen_res.reply.to_lowercase().contains("permission"),
+            "brain must not refuse permission: {}",
+            screen_res.reply
+        );
+        let logged = fs::read_to_string(b.runtime_dir().join("brain_prompt.log")).unwrap_or_default();
+        assert!(logged.contains("Current live screen: @screen_"), "{logged}");
         b.close();
 
         let summary = actions::run_actions(
@@ -2202,7 +2467,7 @@ mod tests {
 
         // Brain camera intent checks (no toggle on status question, off intent, leave_camera_on intent)
         let b = AntigravityBrain::new();
-        let status_res = b.ask("is my camera on?", ScreenMode::Off, "", "", false, false, None, "", "");
+        let status_res = b.ask("is my camera on?", ScreenMode::Off, "", "", "", "", false, false, None, "", "", None);
         assert!(!status_res.camera_on && !status_res.camera_off, "{status_res:?}");
 
         let off_res = b.ask(
@@ -2210,11 +2475,14 @@ mod tests {
             ScreenMode::Off,
             "",
             "",
+            "",
+            "",
             false,
             true,
             None,
             "",
             "",
+            None,
         );
         assert!(off_res.camera_off, "{off_res:?}");
 
@@ -2223,11 +2491,14 @@ mod tests {
             ScreenMode::Off,
             "",
             "",
+            "",
+            "",
             false,
             true,
             None,
             "",
             "",
+            None,
         );
         assert!(leave_res.keep_camera_on && leave_res.end_conversation, "{leave_res:?}");
         b.close();
@@ -2313,11 +2584,14 @@ mod tests {
             ScreenMode::Off,
             "",
             "",
+            "",
+            "",
             false,
             false,
             None,
             &orig_ui,
             "",
+            None,
         );
         assert!(
             !edit_res.code_edits.is_empty()
@@ -2403,6 +2677,7 @@ mod tests {
             ScreenMode::Off,
             false,
             None,
+            None,
         )
         .expect("self-repair loop should fix bad initial edit");
         assert!(b.runtime_dir().join("ui_edit.log").exists(), "rejection must be logged");
@@ -2420,7 +2695,7 @@ mod tests {
             "draw a subtle crosshair in the center",
             "make a small clock widget at the top right",
         ] {
-            let res = b.ask(phrase, ScreenMode::Off, "", "", false, false, None, &orig_ui, "");
+            let res = b.ask(phrase, ScreenMode::Off, "", "", "", "", false, false, None, &orig_ui, "", None);
             assert!(
                 !res.code_edits.is_empty() && res.code_edits.iter().all(|e| e.file == "ui.rhai"),
                 "edit for '{phrase}' must target ui.rhai: {:?}",
@@ -2434,6 +2709,7 @@ mod tests {
                 &orig_ui,
                 ScreenMode::Off,
                 false,
+                None,
                 None,
             )
             .unwrap_or_else(|e| panic!("'{phrase}' failed even after self-repair: {e}"));
@@ -2527,5 +2803,140 @@ mod tests {
             assert!(!tray.is_registered(), "tray icon must unregister cleanly on quit");
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn test_f8_interrupt_and_esc_stop() {
+        let cancel = AtomicBool::new(true);
+        let b = AntigravityBrain::new();
+        let t0 = Instant::now();
+        let res = b.ask("tell me a long story", ScreenMode::Off, "", "", "", "", false, false, None, "", "", Some(&cancel));
+        assert!(t0.elapsed() < Duration::from_secs(1), "cancelled ask must return immediately");
+        assert_eq!(res.reply, "Done.");
+
+        // Verify F8 interrupt preserves previous goal + progress into brain_prompt.log
+        let log_file = b.runtime_dir().join("brain_prompt.log");
+        let _ = fs::remove_file(&log_file);
+        let merged = b.ask(
+            "also draw a house in it",
+            ScreenMode::Off,
+            "Opened Paint",
+            "",
+            "open paint and maximize it",
+            "Open Paint, maximize window",
+            false,
+            false,
+            None,
+            "",
+            "",
+            None,
+        );
+        let logged = fs::read_to_string(&log_file).expect("brain_prompt.log must be written");
+        assert!(logged.contains("INTERRUPTED PREVIOUS COMMAND: open paint and maximize it"), "{logged}");
+        assert!(logged.contains("Previous step result: Opened Paint"), "{logged}");
+        assert!(logged.contains("also draw a house in it"), "{logged}");
+        let _ = merged;
+        b.close();
+
+        // Verify open windows enumeration + Paint Store app launch
+        let wins = actions::list_open_windows_summary();
+        assert!(!wins.is_empty(), "expected visible open windows");
+        let (ok_paint, paint_msg) = actions::open_target_detailed("paint");
+        assert!(ok_paint, "Paint launch failed: {paint_msg}");
+        println!("Paint launch result: {paint_msg}");
+
+        let sh = Arc::new(Mutex::new(SharedState::new()));
+        let (sgen, old_stop) = {
+            let mut g = sh.lock().unwrap();
+            g.mode = SessionMode::Speaking;
+            (Arc::clone(&g.session_gen), Arc::clone(&g.stop_flag))
+        };
+        let (new_gen, new_stop) = {
+            let mut g = sh.lock().unwrap();
+            g.stop_flag.store(true, Ordering::Relaxed);
+            let next_gen = g.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let st = Arc::new(AtomicBool::new(false));
+            g.stop_flag = Arc::clone(&st);
+            g.mode = SessionMode::Listening;
+            (next_gen, st)
+        };
+        assert!(old_stop.load(Ordering::Relaxed));
+        assert!(!new_stop.load(Ordering::Relaxed));
+        assert_eq!(new_gen, 1);
+        assert!(is_stale_or_stopped(&sgen, 0, &old_stop));
+        assert!(!is_stale_or_stopped(&sgen, new_gen, &new_stop));
+    }
+
+    #[test]
+    fn test_situational_stay_awake_and_taskbar() {
+        let b = AntigravityBrain::new();
+        // 1) Help/workflow turn -> brain should stay_awake=true
+        let help_res = b.ask(
+            "I just opened Paint and want to draw a house, help me get started.",
+            ScreenMode::Off,
+            "",
+            "",
+            "",
+            "",
+            false,
+            false,
+            None,
+            "",
+            "",
+            None,
+        );
+        println!(
+            "STAY_AWAKE(help): stay_awake={} reason={} reply={}",
+            help_res.stay_awake, help_res.stay_awake_reason, help_res.reply
+        );
+        assert!(
+            should_continue_conversation(
+                &help_res.reply,
+                &help_res.actions,
+                help_res.expect_reply,
+                "I just opened Paint and want to draw a house, help me get started.",
+                help_res.end_conversation,
+                help_res.stay_awake,
+            ),
+            "help/workflow turn must stay awake"
+        );
+
+        // 2) Undisturbed movie/media command -> must return to orb
+        let movie_res = b.ask(
+            "play the movie",
+            ScreenMode::Off,
+            "",
+            "",
+            "",
+            "",
+            false,
+            false,
+            None,
+            "",
+            "",
+            None,
+        );
+        println!(
+            "STAY_AWAKE(movie): stay_awake={} end={} reason={} reply={}",
+            movie_res.stay_awake, movie_res.end_conversation, movie_res.stay_awake_reason, movie_res.reply
+        );
+        assert!(
+            !should_continue_conversation(
+                &movie_res.reply,
+                &movie_res.actions,
+                movie_res.expect_reply,
+                "play the movie",
+                movie_res.end_conversation,
+                movie_res.stay_awake,
+            ),
+            "play the movie must return to orb"
+        );
+        b.close();
+
+        // 3) Fast-lane "play the movie" returns end_conversation=true
+        assert!(matches!(
+            fast_lane::match_fast_lane("play the movie"),
+            Some(FastOutcome::Reply { end_conversation: true, .. })
+        ));
     }
 }
