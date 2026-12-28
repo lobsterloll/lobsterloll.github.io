@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f3f0e9">
+  <meta name="description" content="Glass Assistant (Rust) — A borderless Windows voice, screen & camera assistant with golden holy-light UI and programmable ui.rhai widgets.">
+  <title>Glass Assistant — LobsterLoll</title>
+  <link rel="icon" href="/favicon.ico?v=lobster1" sizes="any">
+  <link rel="icon" type="image/png" href="/favicon.png?v=lobster1" sizes="128x128">
+  <link rel="stylesheet" href="/style.css?v=20261105-white-loader">
+  <style>
+    .guide-notice { margin: 2rem 0 2.5rem; padding: 1.4rem 1.6rem; border: 1px solid rgba(17,17,17,0.16); border-radius: 16px; background: rgba(255,255,255,0.65); }
+    .guide-notice strong { display: block; margin-bottom: 0.45rem; font-size: 1rem; }
+    .guide-actions { display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: center; margin-top: 1.5rem; }
+    .guide-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1.25rem; margin: 1.5rem 0 2.5rem; }
+    .guide-card { padding: 1.35rem 1.45rem; border: 1px solid rgba(17,17,17,0.12); border-radius: 16px; background: rgba(255,255,255,0.5); }
+    .guide-card h3 { margin: 0.4rem 0 0.55rem; font-size: 1.08rem; }
+    .guide-card p { margin: 0; font-size: 0.94rem; line-height: 1.55; }
+    .guide-list { margin: 1rem 0 0; padding-left: 1.2rem; line-height: 1.65; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; padding: 0.12rem 0.35rem; border-radius: 6px; background: rgba(17,17,17,0.08); }
+  </style>
+</head>
+<body>
+  <main style="max-width: 900px; margin: 0 auto; padding: 3rem 1.5rem 5rem;">
+    <p><a href="/" class="text-link">← Back to LobsterLoll</a></p>
+    <h1>Glass Assistant (Rust)</h1>
+    <p>A lightweight, borderless voice, screen, and camera assistant for Windows with a golden holy-light UI, streamed voice, circular/full-FOV camera eye with object highlighting, programmable <code>ui.rhai</code> self-editing &amp; widgets, and saved customization profiles.</p>
+
+    <div class="guide-notice">
+      <strong>Requires Your Own Google Antigravity Sign-In</strong>
+      No shared API key is included. Install and sign in to Google Antigravity (<code>agy.exe</code>) with your own account before running Glass Assistant. Speech recognition uses built-in Windows Speech Recognition (keyless) or your own optional <code>GLASS_GOOGLE_STT_KEY</code> / <code>stt_key.txt</code>.
+      <div class="guide-actions">
+        <a class="download" href="GlassAssistant-Windows.zip" download="GlassAssistant-Windows.zip"><span>Download GlassAssistant-Windows.zip</span><span aria-hidden="true">↓</span></a>
+      </div>
+    </div>
+
+    <div class="guide-steps">
+      <div class="guide-card">
+        <h3>1. Extract &amp; Run</h3>
+        <p>Extract <code>GlassAssistant-Windows.zip</code> to any folder, keep <code>ui.rhai</code> next to <code>glass_assistant_rust.exe</code>, and launch the exe. A breathing golden orb appears bottom-right.</p>
+      </div>
+      <div class="guide-card">
+        <h3>2. Wake with F8</h3>
+        <p>Press <code>F8</code> to wrap the screen in golden light, auto-pause playing media, and talk. Say <em>"turn back into a dot"</em> or press <code>F8</code> to return to the orb.</p>
+      </div>
+      <div class="guide-card">
+        <h3>3. Screen &amp; Camera Vision</h3>
+        <p>Ask about open windows, pages, or videos anytime. Say <em>"look at me"</em> for the camera eye, point to identify or highlight objects, or <em>"leave the camera there"</em> to keep it open.</p>
+      </div>
+      <div class="guide-card">
+        <h3>4. Customize &amp; Save Profiles</h3>
+        <p>Say <em>"make a diamond in the middle of my screen"</em> or <em>"make a clock widget"</em>. On your first save, pick any folder to store your customizations and voice-switchable profiles.</p>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

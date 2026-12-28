@@ -1,0 +1,2531 @@
+#![windows_subsystem = "windows"]
+
+mod actions;
+mod brain;
+mod camera;
+mod fast_lane;
+mod profiles;
+mod tray;
+mod ui_script;
+mod voice;
+
+use brain::{AntigravityBrain, ScreenMode};
+use camera::CameraManager;
+use fast_lane::FastOutcome;
+use std::ffi::c_void;
+use std::fs;
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+use tray::TrayIcon;
+use ui_script::{DrawCmd, UiConfig, UiProgram};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use voice::VoiceSpeaker;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt,
+    CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
+    DT_LEFT, DT_NOPREFIX, DT_TOP, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    FW_BOLD, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, HTTRANSPARENT, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SetTimer, SetWindowDisplayAffinity, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+
+const TEXT_BOX_W: i32 = 480;
+const TEXT_BOX_H: i32 = 220;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+}
+
+const DEFAULT_UI_RHAI: &str = profiles::FROZEN_DEFAULT_UI_RHAI;
+
+fn load_ui_program() -> UiProgram {
+    let src = profiles::load_startup_ui_source();
+    if let Ok(prog) = UiProgram::compile_and_validate(&src) {
+        return prog;
+    }
+    UiProgram::compile_and_validate(DEFAULT_UI_RHAI).expect("default ui.rhai must compile")
+}
+
+fn validate_ui_rhai_edits(edits: &[brain::CodeEdit], base_src: &str) -> Result<UiProgram, String> {
+    if edits.is_empty() {
+        return Err("No edits provided.".to_string());
+    }
+    for e in edits {
+        if e.file.trim() != "ui.rhai" {
+            return Err(format!(
+                "Only ui.rhai may be edited; core file '{}' is locked.",
+                e.file
+            ));
+        }
+        if e.target.is_empty() {
+            return Err("Edit target snippet cannot be empty.".to_string());
+        }
+    }
+    let mut candidate = base_src.to_string();
+    for e in edits {
+        if !candidate.contains(&e.target) {
+            return Err("Target snippet not found in ui.rhai.".to_string());
+        }
+        candidate = candidate.replacen(&e.target, &e.replacement, 1);
+    }
+    UiProgram::compile_and_validate(&candidate)
+}
+
+fn ensure_save_folder_interactive(
+    speaker: &Arc<VoiceSpeaker>,
+    stop_flag: &AtomicBool,
+    audio_level: &AtomicU32,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = profiles::get_user_data_dir() {
+        return Some(dir);
+    }
+    speaker.speak_streamed(
+        "Where should I save your customizations? Please pick a folder.",
+        stop_flag,
+        audio_level,
+        |_| {},
+    );
+    let chosen = profiles::prompt_folder_picker("Where should I save your customizations?")?;
+    if profiles::set_user_data_dir(&chosen) {
+        Some(chosen)
+    } else {
+        None
+    }
+}
+
+fn log_ui_edit_rejection(runtime_dir: &std::path::Path, edits: &[brain::CodeEdit], err_msg: &str) {
+    use std::io::Write;
+    let log_path = runtime_dir.join("ui_edit.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{now}] REJECTED: {err_msg}\n  edits={edits:?}");
+    }
+}
+
+fn apply_or_repair_ui_edits(
+    brain: &AntigravityBrain,
+    user_text: &str,
+    initial_edits: &[brain::CodeEdit],
+    initial_reply: String,
+    base_ui_src: &str,
+    screen_mode: ScreenMode,
+    camera_active: bool,
+    cam_file: Option<&str>,
+) -> Result<(UiProgram, String), String> {
+    let mut current_edits = initial_edits.to_vec();
+    let mut current_reply = initial_reply;
+
+    for attempt in 0..=2 {
+        match validate_ui_rhai_edits(&current_edits, base_ui_src) {
+            Ok(prog) => return Ok((prog, current_reply)),
+            Err(err_msg) => {
+                log_ui_edit_rejection(brain.runtime_dir(), &current_edits, &err_msg);
+                if attempt == 2 {
+                    return Err(
+                        "Sorry, I couldn't update the UI right now, so I kept your current layout."
+                            .to_string(),
+                    );
+                }
+                let repair_prompt = format!(
+                    "Your previous ui.rhai edit for \"{user_text}\" was rejected with validator error: {err_msg}. \
+                     Fix the ui.rhai code_edits so ui_config() and ui_draw(s) compile and run cleanly. \
+                     Do not edit any other file."
+                );
+                let retry = brain.ask(
+                    &repair_prompt,
+                    screen_mode,
+                    "",
+                    "",
+                    false,
+                    camera_active,
+                    cam_file,
+                    base_ui_src,
+                    "",
+                );
+                if retry.code_edits.is_empty() {
+                    return Err(
+                        "Sorry, I couldn't update the UI right now, so I kept your current layout."
+                            .to_string(),
+                    );
+                }
+                current_edits = retry.code_edits;
+                current_reply = retry.reply;
+            }
+        }
+    }
+    Err("Sorry, I couldn't update the UI right now, so I kept your current layout.".to_string())
+}
+
+struct SharedState {
+    mode: SessionMode,
+    screen_mode: ScreenMode,
+    title_text: String,
+    display_text: String,
+    text_dirty: bool,
+    fade_at: Option<Instant>,
+    post_speech_fade_ms: u64,
+    pending_ui_src: Option<String>,
+    current_ui_src: String,
+    pending_save_profile: bool,
+    audio_level: AtomicU32,
+    stop_flag: AtomicBool,
+    paused_media_ids: Vec<String>,
+    fallback_prev_mute: Option<i32>,
+    brain: Arc<AntigravityBrain>,
+    speaker: Arc<VoiceSpeaker>,
+    camera: Arc<CameraManager>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        let initial_prog = load_ui_program();
+        Self {
+            mode: SessionMode::Idle,
+            screen_mode: ScreenMode::Auto,
+            title_text: String::new(),
+            display_text: String::new(),
+            text_dirty: false,
+            fade_at: None,
+            post_speech_fade_ms: initial_prog.config.post_speech_fade_ms,
+            pending_ui_src: None,
+            current_ui_src: initial_prog.src,
+            pending_save_profile: false,
+            audio_level: AtomicU32::new(0.0f32.to_bits()),
+            stop_flag: AtomicBool::new(false),
+            paused_media_ids: Vec::new(),
+            fallback_prev_mute: None,
+            brain: Arc::new(AntigravityBrain::new()),
+            speaker: Arc::new(VoiceSpeaker::new()),
+            camera: Arc::new(CameraManager::new()),
+        }
+    }
+}
+
+fn apply_camera_privacy_on_idle(camera: &CameraManager) {
+    if camera.is_active() && !camera.keep_camera_on() {
+        camera.stop();
+    }
+}
+
+fn detect_screen_mode_voice(text: &str) -> Option<(ScreenMode, &'static str)> {
+    let cleaned = fast_lane::clean_phrase(text);
+    if matches!(
+        cleaned.as_str(),
+        "see my screen" | "watch my screen" | "vision on" | "allow screen" | "screen vision on"
+    ) {
+        return Some((ScreenMode::Always, "Screen vision is on."));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "vision off" | "screen vision off" | "stop watching my screen" | "stop seeing my screen"
+    ) {
+        return Some((ScreenMode::Off, "Screen vision is off."));
+    }
+    if matches!(cleaned.as_str(), "vision auto" | "screen vision auto") {
+        return Some((ScreenMode::Auto, "Screen vision is on auto."));
+    }
+    None
+}
+
+fn resume_media_on_orb(shared: &Arc<Mutex<SharedState>>) {
+    let (ids, prev_mute) = {
+        let mut g = shared.lock().unwrap();
+        (
+            std::mem::take(&mut g.paused_media_ids),
+            g.fallback_prev_mute.take(),
+        )
+    };
+    if !ids.is_empty() || prev_mute == Some(0) {
+        thread::spawn(move || {
+            if !ids.is_empty() {
+                fast_lane::gsmtc_resume_sessions(&ids);
+            }
+            if prev_mute == Some(0) {
+                fast_lane::mute_system_output_fallback(false);
+            }
+        });
+    }
+}
+
+fn should_continue_conversation(
+    reply: &str,
+    actions: &[brain::BrainAction],
+    expect_reply: bool,
+    user_text: &str,
+    end_conversation: bool,
+) -> bool {
+    if end_conversation || fast_lane::is_end_intent(user_text) {
+        return false;
+    }
+    if expect_reply || reply.trim_end().ends_with('?') {
+        return true;
+    }
+    let low = reply.trim().to_lowercase();
+    if actions.is_empty() && low != "stopped." && low != "done." {
+        return true;
+    }
+    false
+}
+
+fn run_conversation_loop(shared: Arc<Mutex<SharedState>>) {
+    let (brain, speaker, camera) = {
+        let g = shared.lock().unwrap();
+        (
+            Arc::clone(&g.brain),
+            Arc::clone(&g.speaker),
+            Arc::clone(&g.camera),
+        )
+    };
+
+    let mut follow_up = false;
+    loop {
+        if !follow_up {
+            match fast_lane::gsmtc_pause_playing() {
+                Some(ids) if !ids.is_empty() => {
+                    let mut g = shared.lock().unwrap();
+                    for id in ids {
+                        if !g.paused_media_ids.contains(&id) {
+                            g.paused_media_ids.push(id);
+                        }
+                    }
+                    drop(g);
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(prev) = fast_lane::mute_system_output_fallback(true) {
+                        shared.lock().unwrap().fallback_prev_mute = Some(prev);
+                        if prev == 0 {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut g = shared.lock().unwrap();
+            if g.stop_flag.load(Ordering::Relaxed) {
+                g.mode = SessionMode::Idle;
+                return;
+            }
+            g.mode = SessionMode::Listening;
+            if !follow_up {
+                g.title_text = "Glass Assistant".to_string();
+                g.display_text = "Listening...".to_string();
+                g.text_dirty = true;
+                g.fade_at = None;
+            }
+        }
+
+        let (stop_ptr, lvl_ptr) = {
+            let g = shared.lock().unwrap();
+            (
+                &g.stop_flag as *const AtomicBool,
+                &g.audio_level as *const AtomicU32,
+            )
+        };
+        let wait_s = if follow_up { 9.0 } else { 10.0 };
+        let deadline = Instant::now() + Duration::from_secs_f32(wait_s);
+        let mut user_text = String::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now()).as_secs_f32();
+            if rem < 1.5 {
+                break;
+            }
+            let samples = unsafe { voice::record_phrase(&*stop_ptr, &*lvl_ptr, rem) };
+            let stopped = unsafe { (&*stop_ptr).load(Ordering::Relaxed) };
+            if stopped {
+                break;
+            }
+            if let Some(pcm) = samples {
+                if let Some(txt) = voice::transcribe_google(&pcm) {
+                    user_text = txt;
+                    let mut g = shared.lock().unwrap();
+                    g.title_text = user_text.clone();
+                    g.text_dirty = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if user_text.is_empty() || shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
+            apply_camera_privacy_on_idle(&camera);
+            let mut g = shared.lock().unwrap();
+            g.mode = SessionMode::Idle;
+            return;
+        }
+
+        let mut actions_taken = Vec::new();
+        let (reply, expect_reply, end_conv) =
+            if let Some(outcome) = fast_lane::match_fast_lane(&user_text) {
+                match outcome {
+                    FastOutcome::StopImmediate => {
+                        actions::release_all_holds();
+                        apply_camera_privacy_on_idle(&camera);
+                        let mut g = shared.lock().unwrap();
+                        g.display_text = "Stopped.".to_string();
+                        g.text_dirty = true;
+                        g.mode = SessionMode::Idle;
+                        return;
+                    }
+                    FastOutcome::Reply {
+                        text,
+                        end_conversation,
+                        expect_reply,
+                    } => (text, expect_reply, end_conversation),
+                    FastOutcome::Actions { text, actions } => {
+                        actions::run_actions(&actions, Some(unsafe { &*stop_ptr }));
+                        actions_taken = actions;
+                        (text, false, false)
+                    }
+                }
+            } else if shared.lock().unwrap().pending_save_profile {
+                let (cur_src, stop_ref, lvl_ref) = {
+                    let mut g = shared.lock().unwrap();
+                    g.pending_save_profile = false;
+                    (
+                        g.current_ui_src.clone(),
+                        &g.stop_flag as *const AtomicBool,
+                        &g.audio_level as *const AtomicU32,
+                    )
+                };
+                if fast_lane::is_end_intent(&user_text) {
+                    ("Cancelled saving that profile.".to_string(), false, false)
+                } else if let Some(base) =
+                    ensure_save_folder_interactive(&speaker, unsafe { &*stop_ref }, unsafe { &*lvl_ref })
+                {
+                    match profiles::save_profile(&base, &user_text, &cur_src) {
+                        Ok(saved_name) => (format!("Saved profile as {saved_name}."), true, false),
+                        Err(e) => (format!("Could not save profile: {e}"), false, false),
+                    }
+                } else {
+                    ("Cancelled — I didn't save that profile.".to_string(), false, false)
+                }
+            } else if let Some((new_mode, msg)) = detect_screen_mode_voice(&user_text) {
+                shared.lock().unwrap().screen_mode = new_mode;
+                (msg.to_string(), true, false)
+            } else {
+                const MAX_AGENT_STEPS: usize = 8;
+                let screen_mode = shared.lock().unwrap().screen_mode;
+                let mut active_plan = String::new();
+                let mut last_step_summary = String::new();
+                let mut force_screen = false;
+                let mut final_tuple = (String::from("Done."), false, false);
+
+                if !camera.is_active() && brain::needs_camera_for_question(&user_text) {
+                    let _ = camera.start();
+                    thread::sleep(Duration::from_millis(120));
+                }
+
+                for step in 0..MAX_AGENT_STEPS {
+                    if shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
+                        actions::release_all_holds();
+                        apply_camera_privacy_on_idle(&camera);
+                        let mut g = shared.lock().unwrap();
+                        g.mode = SessionMode::Idle;
+                        return;
+                    }
+                    {
+                        let mut g = shared.lock().unwrap();
+                        g.mode = SessionMode::Thinking;
+                        g.display_text = if step == 0 {
+                            "Thinking...".to_string()
+                        } else {
+                            format!("Step {}...", step + 1)
+                        };
+                        g.text_dirty = true;
+                        g.fade_at = None;
+                    }
+
+                    let cam_file = if camera.is_active() {
+                        let p = brain.runtime_dir().join("cam_frame.jpg");
+                        if camera.capture_jpeg(&p) {
+                            Some("cam_frame.jpg")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let (cur_ui_src, prof_ctx) = {
+                        let g = shared.lock().unwrap();
+                        (g.current_ui_src.clone(), profiles::list_profiles_text())
+                    };
+                    let res = brain.ask(
+                        &user_text,
+                        screen_mode,
+                        &last_step_summary,
+                        &active_plan,
+                        force_screen,
+                        camera.is_active(),
+                        cam_file,
+                        &cur_ui_src,
+                        &prof_ctx,
+                    );
+
+                    if res.camera_on && !camera.is_active() {
+                        let _ = camera.start();
+                    }
+                    if res.camera_off && camera.is_active() {
+                        camera.stop();
+                    }
+                    if res.keep_camera_on && camera.is_active() {
+                        camera.set_keep_camera_on(true);
+                    }
+                    camera.set_point_marker(res.point_x_1000, res.point_y_1000);
+                    if res.highlight_clear.eq_ignore_ascii_case("all") {
+                        camera.clear_highlights();
+                    }
+                    if !res.highlight_add.trim().is_empty() {
+                        camera.add_highlight_json(&res.highlight_add);
+                    }
+
+                    let mut reply_text = res.reply;
+                    let mut force_expect_reply = res.expect_reply;
+                    if !res.code_edits.is_empty() {
+                        match apply_or_repair_ui_edits(
+                            &brain,
+                            &user_text,
+                            &res.code_edits,
+                            reply_text,
+                            &cur_ui_src,
+                            screen_mode,
+                            camera.is_active(),
+                            cam_file,
+                        ) {
+                            Ok((new_prog, repaired_reply)) => {
+                                if let Some(base) = ensure_save_folder_interactive(
+                                    &speaker,
+                                    unsafe { &*stop_ptr },
+                                    unsafe { &*lvl_ptr },
+                                ) {
+                                    let _ = profiles::save_working_customization(
+                                        &base,
+                                        &new_prog.src,
+                                        &user_text,
+                                    );
+                                    reply_text = repaired_reply;
+                                    let mut g = shared.lock().unwrap();
+                                    g.post_speech_fade_ms = new_prog.config.post_speech_fade_ms;
+                                    g.current_ui_src = new_prog.src.clone();
+                                    g.pending_ui_src = Some(new_prog.src);
+                                } else {
+                                    reply_text =
+                                        "Cancelled — I didn't save that customization.".to_string();
+                                }
+                            }
+                            Err(plain_err) => {
+                                reply_text = plain_err;
+                            }
+                        }
+                    }
+
+                    if res.reset_to_default {
+                        let (def_src, msg) = profiles::reset_to_default();
+                        let mut g = shared.lock().unwrap();
+                        g.current_ui_src = def_src.clone();
+                        g.pending_ui_src = Some(def_src);
+                        reply_text = msg;
+                    } else if !res.profile_action.trim().is_empty() {
+                        if let Ok(spec) =
+                            serde_json::from_str::<profiles::ProfileActionSpec>(res.profile_action.trim())
+                        {
+                            match spec.action.trim().to_lowercase().as_str() {
+                                "save" => {
+                                    if spec.name.trim().is_empty() {
+                                        shared.lock().unwrap().pending_save_profile = true;
+                                        reply_text = "What would you like to name this profile?".to_string();
+                                        force_expect_reply = true;
+                                    } else if let Some(base) = ensure_save_folder_interactive(
+                                        &speaker,
+                                        unsafe { &*stop_ptr },
+                                        unsafe { &*lvl_ptr },
+                                    ) {
+                                        let cur = shared.lock().unwrap().current_ui_src.clone();
+                                        match profiles::save_profile(&base, &spec.name, &cur) {
+                                            Ok(n) => reply_text = format!("Saved profile as {n}."),
+                                            Err(e) => reply_text = format!("Could not save profile: {e}"),
+                                        }
+                                    } else {
+                                        reply_text = "Cancelled — I didn't save that profile.".to_string();
+                                    }
+                                }
+                                "discard" => {
+                                    let (src, msg) = profiles::discard_unsaved();
+                                    let mut g = shared.lock().unwrap();
+                                    g.current_ui_src = src.clone();
+                                    g.pending_ui_src = Some(src);
+                                    reply_text = msg;
+                                }
+                                "switch" => match profiles::switch_profile(&spec.name) {
+                                    Ok((src, msg)) => {
+                                        let mut g = shared.lock().unwrap();
+                                        g.current_ui_src = src.clone();
+                                        g.pending_ui_src = Some(src);
+                                        reply_text = msg;
+                                    }
+                                    Err(msg) => reply_text = msg,
+                                },
+                                "list" => {
+                                    reply_text = profiles::list_profiles_text();
+                                }
+                                "move_save_dir" => {
+                                    unsafe {
+                                        speaker.speak_streamed(
+                                            "Where should I move your customizations? Please pick a folder.",
+                                            &*stop_ptr,
+                                            &*lvl_ptr,
+                                            |_| {},
+                                        );
+                                    }
+                                    if let Some(new_dir) = profiles::prompt_folder_picker(
+                                        "Where should I move your customizations?",
+                                    ) {
+                                        reply_text = profiles::move_save_location(&new_dir)
+                                            .unwrap_or_else(|e| e);
+                                    } else {
+                                        reply_text = "Cancelled — kept your current save location.".to_string();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    if !res.goal_plan.is_empty() {
+                        active_plan = res.goal_plan.clone();
+                    }
+                    if !res.actions.is_empty() {
+                        last_step_summary =
+                            actions::run_actions(&res.actions, Some(unsafe { &*stop_ptr })).join("; ");
+                        actions_taken.extend(res.actions.clone());
+                    }
+                    final_tuple = (reply_text, force_expect_reply, res.end_conversation);
+                    if res.done
+                        || res.actions.is_empty()
+                        || res.end_conversation
+                        || step + 1 >= MAX_AGENT_STEPS
+                    {
+                        break;
+                    }
+                    force_screen = true;
+                    thread::sleep(Duration::from_millis(250));
+                }
+                final_tuple
+            };
+
+        if shared.lock().unwrap().stop_flag.load(Ordering::Relaxed) {
+            apply_camera_privacy_on_idle(&camera);
+            let mut g = shared.lock().unwrap();
+            g.mode = SessionMode::Idle;
+            return;
+        }
+
+        // Streamed TTS + exact word-by-word text sync (reveals word 1 when audio starts playing)
+        let words: Vec<String> = reply.split_whitespace().map(|s| s.to_string()).collect();
+        let mut last_count = 0usize;
+        {
+            let mut g = shared.lock().unwrap();
+            g.mode = SessionMode::Speaking;
+            g.fade_at = None;
+        }
+
+        unsafe {
+            speaker.speak_streamed(&reply, &*stop_ptr, &*lvl_ptr, |p| {
+                if words.is_empty() {
+                    return;
+                }
+                let count = ((p * words.len() as f32).ceil() as usize).clamp(1, words.len());
+                if count > last_count {
+                    last_count = count;
+                    let chunk = words[..count].join(" ");
+                    let mut g = shared.lock().unwrap();
+                    g.display_text = chunk;
+                    g.text_dirty = true;
+                }
+            });
+        }
+
+        {
+            let mut g = shared.lock().unwrap();
+            if g.stop_flag.load(Ordering::Relaxed) {
+                drop(g);
+                apply_camera_privacy_on_idle(&camera);
+                shared.lock().unwrap().mode = SessionMode::Idle;
+                return;
+            }
+            g.display_text = reply.clone();
+            g.text_dirty = true;
+            g.fade_at = Some(Instant::now() + Duration::from_millis(g.post_speech_fade_ms));
+        }
+
+        if should_continue_conversation(&reply, &actions_taken, expect_reply, &user_text, end_conv) {
+            follow_up = true;
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        apply_camera_privacy_on_idle(&camera);
+        let mut g = shared.lock().unwrap();
+        g.mode = SessionMode::Idle;
+        return;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimMode {
+    Idle,
+    DotFadeOut,
+    WrapIn,
+    Active,
+    UnwrapOut,
+    DotFadeIn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufKind {
+    None,
+    Dot,
+    Full,
+    Partial,
+}
+
+struct TextRasterizer {
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    hfont: HFONT,
+    old_font: HGDIOBJ,
+    bits: *mut u8,
+    samp_dc: HDC,
+    samp_bmp: HBITMAP,
+    samp_old: HGDIOBJ,
+    samp_bits: *mut u8,
+}
+
+impl TextRasterizer {
+    fn new(hdc_scr: HDC, font_name: &str, font_px: i32) -> Self {
+        unsafe {
+            let hdc = CreateCompatibleDC(hdc_scr);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: TEXT_BOX_W,
+                biHeight: -TEXT_BOX_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let old_bmp = SelectObject(hdc, hbmp as HGDIOBJ);
+
+            let face = to_wide(font_name);
+            let hfont = CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                FW_BOLD as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face.as_ptr(),
+            );
+            let old_font = SelectObject(hdc, hfont as HGDIOBJ);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, 0x00FF_FFFF);
+
+            let samp_dc = CreateCompatibleDC(hdc_scr);
+            let mut sbmi: BITMAPINFO = std::mem::zeroed();
+            sbmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 460,
+                biHeight: -85,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut sbits: *mut c_void = null_mut();
+            let samp_bmp = CreateDIBSection(samp_dc, &sbmi, DIB_RGB_COLORS, &mut sbits, null_mut(), 0);
+            let samp_old = SelectObject(samp_dc, samp_bmp as HGDIOBJ);
+
+            Self {
+                hdc,
+                hbmp,
+                old_bmp,
+                hfont,
+                old_font,
+                bits: bits as *mut u8,
+                samp_dc,
+                samp_bmp,
+                samp_old,
+                samp_bits: sbits as *mut u8,
+            }
+        }
+    }
+
+    fn sample_bg_luminance(&self, hdc_scr: HDC, x: i32, y: i32) -> f32 {
+        unsafe {
+            BitBlt(self.samp_dc, 0, 0, 460, 85, hdc_scr, x, y, SRCCOPY);
+            let slice = std::slice::from_raw_parts(self.samp_bits, 460 * 85 * 4);
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for py in (0..85usize).step_by(4) {
+                for px_x in (0..460usize).step_by(4) {
+                    let i = (py * 460 + px_x) * 4;
+                    sum += 0.299 * (slice[i + 2] as f32)
+                        + 0.587 * (slice[i + 1] as f32)
+                        + 0.114 * (slice[i] as f32);
+                    count += 1;
+                }
+            }
+            if count == 0 { 40.0 } else { sum / count as f32 }
+        }
+    }
+
+    fn rasterize_mask(&self, text: &str) -> Vec<u8> {
+        let total = (TEXT_BOX_W * TEXT_BOX_H) as usize;
+        unsafe {
+            std::ptr::write_bytes(self.bits, 0, total * 4);
+            if !text.is_empty() {
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                let mut rc = RECT {
+                    left: 2,
+                    top: 2,
+                    right: TEXT_BOX_W - 2,
+                    bottom: TEXT_BOX_H - 2,
+                };
+                DrawTextW(
+                    self.hdc,
+                    wide.as_mut_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+                );
+            }
+            let raw = std::slice::from_raw_parts(self.bits, total * 4);
+            let mut mask = Vec::with_capacity(total);
+            for px in raw.chunks_exact(4) {
+                mask.push(px[0].max(px[1]).max(px[2]));
+            }
+            mask
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old_font);
+            DeleteObject(self.hfont as HGDIOBJ);
+            SelectObject(self.hdc, self.old_bmp);
+            DeleteObject(self.hbmp as HGDIOBJ);
+            DeleteDC(self.hdc);
+            SelectObject(self.samp_dc, self.samp_old);
+            DeleteObject(self.samp_bmp as HGDIOBJ);
+            DeleteDC(self.samp_dc);
+        }
+    }
+}
+
+struct OverlayState {
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+    hdc_scr: HDC,
+    hdc_mem: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    cfg: UiConfig,
+    half_alpha_f: Vec<f32>,
+    half_prog: Vec<f32>,
+    full_buf: Vec<u8>,
+    dot_buf: Vec<u8>,
+    partial_half: Vec<u8>,
+    partial_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+    buf_kind: BufKind,
+    current_alpha: i32,
+    was_active: bool,
+    anim_mode: AnimMode,
+    anim_t: f32,
+    cam_anim_t: f32,
+    phase: f32,
+    display_level: f32,
+    f8_was_down: bool,
+    last_f8_time: Instant,
+    raster: TextRasterizer,
+    title_raster: TextRasterizer,
+    title_mask: Vec<u8>,
+    text_mask: Vec<u8>,
+    title_rgb: [u8; 3],
+    text_rgb: [u8; 3],
+    shadow_rgb: [u8; 3],
+    ui_prog: UiProgram,
+    prev_ui_prog: Option<UiProgram>,
+    start_time: Instant,
+    cached_draw_cmds: Vec<DrawCmd>,
+    tray: TrayIcon,
+    shared: Arc<Mutex<SharedState>>,
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn upscale_premul_bgra(half_rgba: &[u8], sw: i32, sh: i32, w: i32, h: i32, out: &mut [u8]) {
+    let sw_f = (sw - 1).max(1) as f32;
+    let sh_f = (sh - 1).max(1) as f32;
+    let w_f = (w - 1).max(1) as f32;
+    let h_f = (h - 1).max(1) as f32;
+
+    for y in 0..h {
+        let sy = (y as f32 / h_f) * sh_f;
+        let y0 = (sy.floor() as i32).clamp(0, sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        let row0 = (y0 * sw) as usize;
+        let row1 = (y1 * sw) as usize;
+
+        for x in 0..w {
+            let sx = (x as f32 / w_f) * sw_f;
+            let x0 = (sx.floor() as i32).clamp(0, sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+
+            let i00 = (row0 + x0 as usize) * 4;
+            let i10 = (row0 + x1 as usize) * 4;
+            let i01 = (row1 + x0 as usize) * 4;
+            let i11 = (row1 + x1 as usize) * 4;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let r = half_rgba[i00] as f32 * w00 + half_rgba[i10] as f32 * w10 + half_rgba[i01] as f32 * w01 + half_rgba[i11] as f32 * w11;
+            let g = half_rgba[i00 + 1] as f32 * w00 + half_rgba[i10 + 1] as f32 * w10 + half_rgba[i01 + 1] as f32 * w01 + half_rgba[i11 + 1] as f32 * w11;
+            let b = half_rgba[i00 + 2] as f32 * w00 + half_rgba[i10 + 2] as f32 * w10 + half_rgba[i01 + 2] as f32 * w01 + half_rgba[i11 + 2] as f32 * w11;
+            let a = half_rgba[i00 + 3] as f32 * w00 + half_rgba[i10 + 3] as f32 * w10 + half_rgba[i01 + 3] as f32 * w01 + half_rgba[i11 + 3] as f32 * w11;
+
+            let af = a / 255.0;
+            let dst = ((y * w + x) as usize) * 4;
+            out[dst] = (b * af).round().clamp(0.0, 255.0) as u8;
+            out[dst + 1] = (g * af).round().clamp(0.0, 255.0) as u8;
+            out[dst + 2] = (r * af).round().clamp(0.0, 255.0) as u8;
+            out[dst + 3] = a.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn shape_sdf(px: f32, py: f32, cw: f32, ch: f32, shape: &str) -> f32 {
+    if shape == "square" || shape == "rectangle" {
+        let hw = cw * 0.5;
+        let hh = ch * 0.5;
+        let rad = (cw.min(ch) * 0.2).clamp(4.0, 14.0);
+        let dx = px.abs() - (hw - rad);
+        let dy = py.abs() - (hh - rad);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad
+    } else if shape == "triangle" {
+        let r = cw.min(ch) * 0.48;
+        let mut qx = px.abs();
+        let mut qy = -(py - r * 0.14);
+        let k = 3.0f32.sqrt();
+        qx -= r;
+        qy += r / k;
+        if qx + k * qy > 0.0 {
+            let nx = (qx - k * qy) * 0.5;
+            let ny = (-k * qx - qy) * 0.5;
+            qx = nx;
+            qy = ny;
+        }
+        qx -= qx.clamp(-2.0 * r, 0.0);
+        -qx.hypot(qy) * qy.signum()
+    } else {
+        px.hypot(py) - (cw.min(ch) * 0.5)
+    }
+}
+
+fn build_dot_buffer(w: i32, h: i32, cfg: &UiConfig) -> Vec<u8> {
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let cx = w as f32 - cfg.orb_offset_x;
+    let cy = h as f32 - cfg.orb_offset_y;
+    let rad = cfg.orb_radius;
+    let y0 = ((cy - rad).floor() as i32).max(0);
+    let y1 = ((cy + rad).ceil() as i32 + 1).min(h);
+    let x0 = ((cx - rad).floor() as i32).max(0);
+    let x1 = ((cx + rad).ceil() as i32 + 1).min(w);
+    let [or_c, og_c, ob_c] = cfg.orb_rgb;
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x as f32 - cx;
+            let py = y as f32 - cy;
+            let dist = if cfg.orb_shape == "circle" {
+                px.hypot(py)
+            } else {
+                (shape_sdf(px, py, rad * 1.4, rad * 1.4, &cfg.orb_shape) + rad * 0.7).max(0.0)
+            };
+            let t = (1.0 - dist / rad).clamp(0.0, 1.0);
+            let halo_a = t.powf(2.6) * 210.0;
+            let core_t = (1.0 - dist / (rad * 0.27).max(3.0)).clamp(0.0, 1.0);
+            let core_a = core_t.powf(1.4) * 255.0;
+            let alpha = halo_a.max(core_a).clamp(0.0, 255.0);
+            let r = (or_c + (255.0 - or_c) * core_t.powf(1.2)).clamp(0.0, 255.0);
+            let g = (og_c + (250.0 - og_c) * core_t.powf(1.2)).clamp(0.0, 255.0);
+            let b = (ob_c + (205.0 - ob_c) * core_t.powf(1.4)).clamp(0.0, 255.0);
+
+            let af = alpha / 255.0;
+            let idx = ((y * w + x) as usize) * 4;
+            buf[idx] = (b * af).round() as u8;
+            buf[idx + 1] = (g * af).round() as u8;
+            buf[idx + 2] = (r * af).round() as u8;
+            buf[idx + 3] = alpha.round() as u8;
+        }
+    }
+    buf
+}
+
+fn build_glow_buffers(
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+    cfg: &UiConfig,
+) -> (Vec<f32>, Vec<f32>, Vec<u8>, Vec<u8>) {
+    let half_len = (sw * sh) as usize;
+    let full_len = (w * h * 4) as usize;
+    let mut half_rgba = vec![0u8; half_len * 4];
+    let mut half_alpha_f = vec![0.0f32; half_len];
+    let mut half_prog = vec![0.0f32; half_len];
+
+    let glow_depth = ((sw.min(sh) as f32) * cfg.glow_reach_ratio).max(14.0);
+    let [gr, gg, gb] = cfg.glow_rgb;
+    let denom = ((sw - 1) + (sh - 1)).max(1) as f32;
+
+    for y in 0..sh {
+        let dy = y.min((sh - 1) - y) as f32;
+        let ty = (1.0 - dy / glow_depth).clamp(0.0, 1.0);
+        for x in 0..sw {
+            let dx = x.min((sw - 1) - x) as f32;
+            let tx = (1.0 - dx / glow_depth).clamp(0.0, 1.0);
+            let edge_t = 1.0 - (1.0 - tx) * (1.0 - ty);
+            let falloff = edge_t.powf(2.8);
+            let alpha = if cfg.glow_enabled {
+                (falloff * 235.0).clamp(0.0, 255.0)
+            } else {
+                0.0
+            };
+
+            let idx = (y * sw + x) as usize;
+            half_alpha_f[idx] = alpha;
+            half_prog[idx] = (((sw - 1) - x) + ((sh - 1) - y)) as f32 / denom;
+
+            let p4 = idx * 4;
+            half_rgba[p4] = (gr + (255.0 - gr) * edge_t.powi(3)).clamp(0.0, 255.0) as u8;
+            half_rgba[p4 + 1] = (gg + (242.0 - gg) * edge_t.powi(3)).clamp(0.0, 255.0) as u8;
+            half_rgba[p4 + 2] = (gb + (180.0 - gb) * edge_t.powi(4)).clamp(0.0, 255.0) as u8;
+            half_rgba[p4 + 3] = alpha as u8;
+        }
+    }
+
+    let mut full_buf = vec![0u8; full_len];
+    upscale_premul_bgra(&half_rgba, sw, sh, w, h, &mut full_buf);
+    (half_alpha_f, half_prog, half_rgba, full_buf)
+}
+
+impl OverlayState {
+    fn new(hwnd: HWND, w: i32, h: i32, shared: Arc<Mutex<SharedState>>) -> Self {
+        let ui_prog = load_ui_program();
+        let cfg = ui_prog.config.clone();
+        let sw = (w / 2).max(2);
+        let sh = (h / 2).max(2);
+        let full_len = (w * h * 4) as usize;
+
+        let (half_alpha_f, half_prog, partial_half, full_buf) =
+            build_glow_buffers(w, h, sw, sh, &cfg);
+        let dot_buf = build_dot_buffer(w, h, &cfg);
+        let partial_buf = vec![0u8; full_len];
+        let comp_buf = vec![0u8; full_len];
+
+        unsafe {
+            let hdc_scr = GetDC(null_mut());
+            let hdc_mem = CreateCompatibleDC(hdc_scr);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let old_bmp = SelectObject(hdc_mem, hbmp as HGDIOBJ);
+            let raster = TextRasterizer::new(hdc_scr, &cfg.toast_font, cfg.toast_size);
+            let title_raster =
+                TextRasterizer::new(hdc_scr, &cfg.toast_font, (cfg.toast_size - 2).max(12));
+
+            let mut st = Self {
+                hwnd,
+                w,
+                h,
+                sw,
+                sh,
+                hdc_scr,
+                hdc_mem,
+                hbmp,
+                old_bmp,
+                bits: bits as *mut u8,
+                cfg: cfg.clone(),
+                half_alpha_f,
+                half_prog,
+                full_buf,
+                dot_buf,
+                partial_half,
+                partial_buf,
+                comp_buf,
+                buf_kind: BufKind::None,
+                current_alpha: -1,
+                was_active: false,
+                anim_mode: AnimMode::Idle,
+                anim_t: 0.0,
+                cam_anim_t: 0.0,
+                phase: 0.0,
+                display_level: 0.0,
+                f8_was_down: false,
+                last_f8_time: Instant::now(),
+                raster,
+                title_raster,
+                title_mask: Vec::new(),
+                text_mask: Vec::new(),
+                title_rgb: [255, 217, 102],
+                text_rgb: cfg.text_light_rgb,
+                shadow_rgb: [17, 15, 12],
+                ui_prog,
+                prev_ui_prog: None,
+                start_time: Instant::now(),
+                cached_draw_cmds: Vec::new(),
+                tray: TrayIcon::register(hwnd),
+                shared,
+            };
+            st.set_dot_intensity(0.55);
+            st
+        }
+    }
+
+    fn push_layered(&mut self, global_alpha: f32) {
+        let alpha = (global_alpha * 255.0).round().clamp(0.0, 255.0) as i32;
+        let pt_dst = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: self.w, cy: self.h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let bf = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                self.hdc_scr,
+                &pt_dst,
+                &sz,
+                self.hdc_mem,
+                &pt_src,
+                0,
+                &bf,
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    fn push_intensity(&mut self, intensity: f32) {
+        let alpha = (intensity * 255.0).round().clamp(0.0, 255.0) as i32;
+        if alpha == self.current_alpha {
+            return;
+        }
+        self.current_alpha = alpha;
+        self.push_layered(intensity);
+    }
+
+    fn apply_new_ui_config(&mut self, new_cfg: UiConfig) {
+        let font_changed =
+            new_cfg.toast_font != self.cfg.toast_font || new_cfg.toast_size != self.cfg.toast_size;
+        self.cfg = new_cfg;
+        let (half_alpha_f, half_prog, partial_half, full_buf) =
+            build_glow_buffers(self.w, self.h, self.sw, self.sh, &self.cfg);
+        self.half_alpha_f = half_alpha_f;
+        self.half_prog = half_prog;
+        self.partial_half = partial_half;
+        self.full_buf = full_buf;
+        self.dot_buf = build_dot_buffer(self.w, self.h, &self.cfg);
+        self.buf_kind = BufKind::None;
+        self.current_alpha = -1;
+        if font_changed {
+            self.raster.destroy();
+            self.title_raster.destroy();
+            self.raster = TextRasterizer::new(self.hdc_scr, &self.cfg.toast_font, self.cfg.toast_size);
+            self.title_raster = TextRasterizer::new(
+                self.hdc_scr,
+                &self.cfg.toast_font,
+                (self.cfg.toast_size - 2).max(12),
+            );
+        }
+        self.refresh_text_colors();
+    }
+
+    fn overlay_camera_eye(&mut self) {
+        if self.cam_anim_t <= 0.01 {
+            return;
+        }
+        let e = ease_in_out(self.cam_anim_t);
+        let target_sz = self.cfg.camera_size;
+        let cw = (14.0 + (target_sz - 14.0) * e).round().clamp(14.0, target_sz);
+        let is_rect = self.cfg.camera_shape == "rectangle";
+        let ch = if is_rect { (cw * 0.75).round().max(10.0) } else { cw };
+        let pad = 16.0f32;
+        let x1 = (self.w as f32) - self.cfg.camera_offset_x;
+        let y1 = (self.h as f32) - self.cfg.camera_offset_y;
+        let x0 = x1 - cw;
+        let y0 = y1 - ch;
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let pulse = 0.5 + 0.5 * (self.phase * 1.4).sin();
+        let [gr, gg, gb] = self.cfg.glow_rgb;
+        let gold_r = (gr + 15.0 * pulse).min(255.0);
+        let gold_g = (gg + 24.0 * pulse).min(255.0);
+        let gold_b = (gb + 42.0 * pulse).min(255.0);
+
+        let (frame_opt, point_xy, highlights) = {
+            let cam = Arc::clone(&self.shared.lock().unwrap().camera);
+            let frame = cam.latest_frame();
+            let pt = if e >= 0.8 { cam.point_marker() } else { (-1, -1) };
+            let hls = if e >= 0.8 {
+                frame
+                    .as_ref()
+                    .map(|f| cam.track_and_get_highlights(f))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (frame, pt, hls)
+        };
+
+        let (crop_x0, crop_y0, crop_w, crop_h, fw, fh) = if let Some(ref f) = frame_opt {
+            let fw_f = f.width() as f32;
+            let fh_f = f.height() as f32;
+            if is_rect {
+                (0.0, 0.0, fw_f, fh_f, f.width(), f.height())
+            } else {
+                let side = fw_f.min(fh_f).max(1.0);
+                ((fw_f - side) * 0.5, (fh_f - side) * 0.5, side, side, f.width(), f.height())
+            }
+        } else {
+            (0.0, 0.0, 1.0, 1.0, 1, 1)
+        };
+
+        let ix0 = ((x0 - pad).floor() as i32).max(0);
+        let iy0 = ((y0 - pad).floor() as i32).max(0);
+        let ix1 = ((x1 + pad).ceil() as i32).min(self.w);
+        let iy1 = ((y1 + pad).ceil() as i32).min(self.h);
+
+        for sy in iy0..iy1 {
+            let py = (sy as f32) + 0.5 - cy;
+            for sx in ix0..ix1 {
+                let px = (sx as f32) + 0.5 - cx;
+                let sdf = shape_sdf(px, py, cw, ch, &self.cfg.camera_shape);
+                let cam_a = (0.5 - sdf / 1.2).clamp(0.0, 1.0);
+                let halo_a = if self.cfg.glow_enabled {
+                    let gt = (1.0 - sdf.max(0.0) / 13.0).clamp(0.0, 1.0);
+                    gt.powf(2.5) * (0.78 + 0.16 * pulse)
+                } else {
+                    0.0
+                };
+                let total_a = cam_a.max(halo_a).clamp(0.0, 1.0);
+                if total_a <= 0.002 {
+                    continue;
+                }
+
+                let inner_edge = if self.cfg.glow_enabled {
+                    (-(((-sdf).max(0.0) / 1.4).powi(2))).exp() * 0.35
+                } else {
+                    0.0
+                };
+                let (mut sr, mut sg, mut sb) = if cam_a > 0.02 {
+                    if let Some(ref f) = frame_opt {
+                        let u = ((sx as f32 - x0) / cw).clamp(0.0, 0.999);
+                        let v = ((sy as f32 - y0) / ch).clamp(0.0, 0.999);
+                        let fx = ((crop_x0 + u * crop_w) as u32).min(fw.saturating_sub(1));
+                        let fy = ((crop_y0 + v * crop_h) as u32).min(fh.saturating_sub(1));
+                        let p = f.get_pixel(fx, fy);
+                        (p[0] as f32, p[1] as f32, p[2] as f32)
+                    } else {
+                        (24.0, 19.0, 11.0)
+                    }
+                } else {
+                    (gold_r, gold_g, gold_b)
+                };
+
+                if cam_a > 0.02 && !highlights.is_empty() && cw >= 90.0 {
+                    for (box_sq, [hr, hg, hb]) in &highlights {
+                        let hx0 = x0 + box_sq[0] * cw;
+                        let hy0 = y0 + box_sq[1] * ch;
+                        let hx1 = x0 + box_sq[2] * cw;
+                        let hy1 = y0 + box_sq[3] * ch;
+                        let hw_b = ((hx1 - hx0) * 0.5).max(6.0);
+                        let hh_b = ((hy1 - hy0) * 0.5).max(6.0);
+                        let hrad = 10.0f32.min(hw_b * 0.4).min(hh_b * 0.4);
+                        let hdx = (sx as f32 + 0.5 - (hx0 + hx1) * 0.5).abs() - (hw_b - hrad);
+                        let hdy = (sy as f32 + 0.5 - (hy0 + hy1) * 0.5).abs() - (hh_b - hrad);
+                        let hsdf =
+                            hdx.max(0.0).hypot(hdy.max(0.0)) + hdx.max(hdy).min(0.0) - hrad;
+                        let ad = hsdf.abs();
+                        let hl_a = ((-((ad / 2.2).powi(2))).exp() * 0.92
+                            + (-((ad / 6.5).powi(2))).exp() * (0.38 + 0.14 * pulse))
+                            .clamp(0.0, 1.0)
+                            * cam_a;
+                        sr = sr * (1.0 - hl_a) + (*hr as f32) * hl_a;
+                        sg = sg * (1.0 - hl_a) + (*hg as f32) * hl_a;
+                        sb = sb * (1.0 - hl_a) + (*hb as f32) * hl_a;
+                    }
+                }
+
+                if cam_a > 0.02
+                    && (0..=1000).contains(&point_xy.0)
+                    && (0..=1000).contains(&point_xy.1)
+                    && cw >= 110.0
+                {
+                    let mx = x0 + (point_xy.0 as f32 / 1000.0) * cw;
+                    let my = y0 + (point_xy.1 as f32 / 1000.0) * ch;
+                    let mdist = (sx as f32 + 0.5 - mx).hypot(sy as f32 + 0.5 - my);
+                    let ring_a = (-((mdist - 7.0) / 1.4).powi(2)).exp() * 0.95;
+                    let dot_a = (1.0 - mdist / 3.2).clamp(0.0, 1.0);
+                    let m_a = ring_a.max(dot_a).clamp(0.0, 1.0) * cam_a;
+                    sr = sr * (1.0 - m_a) + 255.0 * m_a;
+                    sg = sg * (1.0 - m_a) + 236.0 * m_a;
+                    sb = sb * (1.0 - m_a) + 140.0 * m_a;
+                }
+
+                let gold_w = if self.cfg.glow_enabled {
+                    if cam_a > 0.85 { inner_edge } else { 1.0 }
+                } else {
+                    0.0
+                };
+                sr = sr * (1.0 - gold_w) + gold_r * gold_w;
+                sg = sg * (1.0 - gold_w) + gold_g * gold_w;
+                sb = sb * (1.0 - gold_w) + gold_b * gold_w;
+
+                let di = ((sy * self.w + sx) as usize) * 4;
+                let inv = 1.0 - total_a;
+                self.comp_buf[di] =
+                    (sb * total_a + self.comp_buf[di] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.comp_buf[di + 1] =
+                    (sg * total_a + self.comp_buf[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.comp_buf[di + 2] =
+                    (sr * total_a + self.comp_buf[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.comp_buf[di + 3] =
+                    (total_a * 255.0 + self.comp_buf[di + 3] as f32 * inv).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    fn set_dot_intensity(&mut self, intensity: f32) {
+        if self.cam_anim_t > 0.01 || !self.cached_draw_cmds.is_empty() {
+            let n = self.dot_buf.len();
+            for i in (0..n).step_by(4) {
+                self.comp_buf[i] = ((self.dot_buf[i] as f32) * intensity) as u8;
+                self.comp_buf[i + 1] = ((self.dot_buf[i + 1] as f32) * intensity) as u8;
+                self.comp_buf[i + 2] = ((self.dot_buf[i + 2] as f32) * intensity) as u8;
+                self.comp_buf[i + 3] = ((self.dot_buf[i + 3] as f32) * intensity) as u8;
+            }
+            if !self.cached_draw_cmds.is_empty() {
+                ui_script::render_draw_cmds(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    self.hdc_scr,
+                    &self.cached_draw_cmds,
+                );
+            }
+            self.overlay_camera_eye();
+            unsafe {
+                copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, n);
+            }
+            self.buf_kind = BufKind::Full;
+            self.current_alpha = -1;
+            self.push_layered(1.0);
+            return;
+        }
+        if self.buf_kind != BufKind::Dot {
+            unsafe {
+                copy_nonoverlapping(self.dot_buf.as_ptr(), self.bits, self.dot_buf.len());
+            }
+            self.buf_kind = BufKind::Dot;
+            self.current_alpha = -1;
+        }
+        self.push_intensity(intensity);
+    }
+
+    fn draw_text_mask_onto(&mut self, mask: &[u8], ox: i32, oy: i32, rgb: [u8; 3], text_alpha: f32) {
+        if text_alpha <= 0.01 || mask.is_empty() {
+            return;
+        }
+        let [sr, sg, sb] = self.shadow_rgb;
+        let [tr, tg, tb] = rgb;
+        for (dx, dy, s_mul) in [(2, 2, 0.28f32), (1, 1, 0.55f32)] {
+            for ty in 0..TEXT_BOX_H {
+                let sy = oy + ty + dy;
+                if sy < 0 || sy >= self.h {
+                    continue;
+                }
+                for tx in 0..TEXT_BOX_W {
+                    let sx = ox + tx + dx;
+                    if sx < 0 || sx >= self.w {
+                        continue;
+                    }
+                    let m = mask[(ty * TEXT_BOX_W + tx) as usize];
+                    if m == 0 {
+                        continue;
+                    }
+                    let sa = (m as f32 / 255.0) * s_mul * text_alpha;
+                    let di = ((sy * self.w + sx) as usize) * 4;
+                    let inv = 1.0 - sa;
+                    self.comp_buf[di] = (sb as f32 * sa + self.comp_buf[di] as f32 * inv).min(255.0) as u8;
+                    self.comp_buf[di + 1] = (sg as f32 * sa + self.comp_buf[di + 1] as f32 * inv).min(255.0) as u8;
+                    self.comp_buf[di + 2] = (sr as f32 * sa + self.comp_buf[di + 2] as f32 * inv).min(255.0) as u8;
+                    self.comp_buf[di + 3] = (sa * 255.0 + self.comp_buf[di + 3] as f32 * inv).min(255.0) as u8;
+                }
+            }
+        }
+        for ty in 0..TEXT_BOX_H {
+            let sy = oy + ty;
+            if sy < 0 || sy >= self.h {
+                continue;
+            }
+            for tx in 0..TEXT_BOX_W {
+                let sx = ox + tx;
+                if sx < 0 || sx >= self.w {
+                    continue;
+                }
+                let m = mask[(ty * TEXT_BOX_W + tx) as usize];
+                if m == 0 {
+                    continue;
+                }
+                let ta = (m as f32 / 255.0) * text_alpha;
+                let di = ((sy * self.w + sx) as usize) * 4;
+                let inv = 1.0 - ta;
+                self.comp_buf[di] = (tb as f32 * ta + self.comp_buf[di] as f32 * inv).min(255.0) as u8;
+                self.comp_buf[di + 1] = (tg as f32 * ta + self.comp_buf[di + 1] as f32 * inv).min(255.0) as u8;
+                self.comp_buf[di + 2] = (tr as f32 * ta + self.comp_buf[di + 2] as f32 * inv).min(255.0) as u8;
+                self.comp_buf[di + 3] = (ta * 255.0 + self.comp_buf[di + 3] as f32 * inv).min(255.0) as u8;
+            }
+        }
+    }
+
+    fn composite_glow_and_text(&mut self, glow_src: &[u8], glow_alpha: f32, text_alpha: f32) {
+        let n = glow_src.len();
+        for i in (0..n).step_by(4) {
+            self.comp_buf[i] = ((glow_src[i] as f32) * glow_alpha) as u8;
+            self.comp_buf[i + 1] = ((glow_src[i + 1] as f32) * glow_alpha) as u8;
+            self.comp_buf[i + 2] = ((glow_src[i + 2] as f32) * glow_alpha) as u8;
+            self.comp_buf[i + 3] = ((glow_src[i + 3] as f32) * glow_alpha) as u8;
+        }
+
+        let ox = self.cfg.toast_x;
+        let oy = self.cfg.toast_y;
+        let title_m = std::mem::take(&mut self.title_mask);
+        let body_m = std::mem::take(&mut self.text_mask);
+        self.draw_text_mask_onto(&title_m, ox, oy, self.title_rgb, text_alpha);
+        let body_y = oy + self.cfg.toast_size + 6;
+        self.draw_text_mask_onto(&body_m, ox, body_y, self.text_rgb, text_alpha);
+        self.title_mask = title_m;
+        self.text_mask = body_m;
+
+        if !self.cached_draw_cmds.is_empty() {
+            ui_script::render_draw_cmds(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                self.hdc_scr,
+                &self.cached_draw_cmds,
+            );
+        }
+        self.overlay_camera_eye();
+
+        unsafe {
+            copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
+        }
+        self.buf_kind = BufKind::Full;
+        self.current_alpha = -1;
+        self.push_layered(1.0);
+    }
+
+    fn set_wrap_progress(&mut self, eased_t: f32, intensity: f32, text_alpha: f32) {
+        let feather = 0.12f32;
+        let head = eased_t * (1.0 + feather);
+        for i in 0..self.half_alpha_f.len() {
+            let mask = ((head - self.half_prog[i]) / feather).clamp(0.0, 1.0);
+            self.partial_half[i * 4 + 3] = (self.half_alpha_f[i] * mask) as u8;
+        }
+        upscale_premul_bgra(
+            &self.partial_half,
+            self.sw,
+            self.sh,
+            self.w,
+            self.h,
+            &mut self.partial_buf,
+        );
+        self.buf_kind = BufKind::Partial;
+        let pbuf = std::mem::take(&mut self.partial_buf);
+        self.composite_glow_and_text(&pbuf, intensity, text_alpha);
+        self.partial_buf = pbuf;
+    }
+
+    fn refresh_text_colors(&mut self) {
+        let lum = self.raster.sample_bg_luminance(self.hdc_scr, self.cfg.toast_x, self.cfg.toast_y);
+        if lum >= 140.0 {
+            self.title_rgb = [138, 90, 5];
+            self.text_rgb = self.cfg.text_dark_rgb;
+            self.shadow_rgb = [247, 244, 236];
+        } else {
+            self.title_rgb = [255, 217, 102];
+            self.text_rgb = self.cfg.text_light_rgb;
+            self.shadow_rgb = [17, 15, 12];
+        }
+    }
+
+    fn toggle_listen_or_interrupt(&mut self) {
+        let is_currently_idle = {
+            let g = self.shared.lock().unwrap();
+            g.mode == SessionMode::Idle
+        };
+        if is_currently_idle {
+            {
+                let mut g = self.shared.lock().unwrap();
+                g.stop_flag.store(false, Ordering::Relaxed);
+                g.mode = SessionMode::Listening;
+                g.title_text.clear();
+                g.display_text.clear();
+                g.text_dirty = false;
+                g.fade_at = None;
+            }
+            let sh_cl = Arc::clone(&self.shared);
+            thread::spawn(move || run_conversation_loop(sh_cl));
+        } else {
+            actions::release_all_holds();
+            let g = self.shared.lock().unwrap();
+            g.stop_flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn show_tray_menu(&self) {
+        let mode_lbl = match self.shared.lock().unwrap().screen_mode {
+            ScreenMode::Auto => "Auto",
+            ScreenMode::Always => "Always",
+            ScreenMode::Off => "Off",
+        };
+        let active_prof = profiles::active_profile_name();
+        self.tray.show_menu(mode_lbl, &active_prof);
+    }
+
+    fn handle_tray_command(&mut self, cmd_id: usize) {
+        match cmd_id {
+            tray::ID_TRAY_TOGGLE => self.toggle_listen_or_interrupt(),
+            tray::ID_TRAY_VISION => {
+                let mut g = self.shared.lock().unwrap();
+                g.screen_mode = match g.screen_mode {
+                    ScreenMode::Auto => ScreenMode::Always,
+                    ScreenMode::Always => ScreenMode::Off,
+                    ScreenMode::Off => ScreenMode::Auto,
+                };
+            }
+            tray::ID_TRAY_STOP => {
+                actions::release_all_holds();
+                let g = self.shared.lock().unwrap();
+                g.stop_flag.store(true, Ordering::Relaxed);
+            }
+            tray::ID_TRAY_SAVE_PROFILE => {
+                let sh = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    let (sp, cur_src, stop_ptr, lvl_ptr) = {
+                        let g = sh.lock().unwrap();
+                        (
+                            Arc::clone(&g.speaker),
+                            g.current_ui_src.clone(),
+                            &g.stop_flag as *const AtomicBool as usize,
+                            &g.audio_level as *const AtomicU32 as usize,
+                        )
+                    };
+                    unsafe {
+                        let Some(base) = ensure_save_folder_interactive(
+                            &sp,
+                            &*(stop_ptr as *const AtomicBool),
+                            &*(lvl_ptr as *const AtomicU32),
+                        ) else {
+                            return;
+                        };
+                        let msg = match profiles::save_profile(&base, "", &cur_src) {
+                            Ok(n) => format!("Saved profile as {n}."),
+                            Err(e) => format!("Could not save profile: {e}"),
+                        };
+                        sp.speak_streamed(
+                            &msg,
+                            &*(stop_ptr as *const AtomicBool),
+                            &*(lvl_ptr as *const AtomicU32),
+                            |_| {},
+                        );
+                    }
+                });
+            }
+            tray::ID_TRAY_LIST_PROFILES => {
+                let sh = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    let (sp, stop_ptr, lvl_ptr) = {
+                        let g = sh.lock().unwrap();
+                        (
+                            Arc::clone(&g.speaker),
+                            &g.stop_flag as *const AtomicBool as usize,
+                            &g.audio_level as *const AtomicU32 as usize,
+                        )
+                    };
+                    let msg = profiles::list_profiles_text();
+                    unsafe {
+                        sp.speak_streamed(
+                            &msg,
+                            &*(stop_ptr as *const AtomicBool),
+                            &*(lvl_ptr as *const AtomicU32),
+                            |_| {},
+                        );
+                    }
+                });
+            }
+            tray::ID_TRAY_MOVE_SAVE_DIR => {
+                let sh = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    let (sp, stop_ptr, lvl_ptr) = {
+                        let g = sh.lock().unwrap();
+                        (
+                            Arc::clone(&g.speaker),
+                            &g.stop_flag as *const AtomicBool as usize,
+                            &g.audio_level as *const AtomicU32 as usize,
+                        )
+                    };
+                    unsafe {
+                        sp.speak_streamed(
+                            "Where should I move your customizations? Please pick a folder.",
+                            &*(stop_ptr as *const AtomicBool),
+                            &*(lvl_ptr as *const AtomicU32),
+                            |_| {},
+                        );
+                        let msg = if let Some(new_dir) = profiles::prompt_folder_picker(
+                            "Where should I move your customizations?",
+                        ) {
+                            profiles::move_save_location(&new_dir).unwrap_or_else(|e| e)
+                        } else {
+                            "Cancelled — kept your current save location.".to_string()
+                        };
+                        sp.speak_streamed(
+                            &msg,
+                            &*(stop_ptr as *const AtomicBool),
+                            &*(lvl_ptr as *const AtomicU32),
+                            |_| {},
+                        );
+                    }
+                });
+            }
+            tray::ID_TRAY_RESET_DEFAULT => {
+                let (def_src, _) = profiles::reset_to_default();
+                let mut g = self.shared.lock().unwrap();
+                g.current_ui_src = def_src.clone();
+                g.pending_ui_src = Some(def_src);
+            }
+            tray::ID_TRAY_QUIT => unsafe {
+                DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) {
+        let f8_down = unsafe { (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0 };
+        if f8_down && !self.f8_was_down && self.last_f8_time.elapsed().as_secs_f32() >= 0.35 {
+            self.last_f8_time = Instant::now();
+            self.toggle_listen_or_interrupt();
+        }
+        self.f8_was_down = f8_down;
+
+        let pending_src = {
+            let mut g = self.shared.lock().unwrap();
+            g.pending_ui_src.take()
+        };
+        if let Some(src) = pending_src {
+            if let Ok(new_prog) = UiProgram::compile_and_validate(&src) {
+                let new_cfg = new_prog.config.clone();
+                let old = std::mem::replace(&mut self.ui_prog, new_prog);
+                self.prev_ui_prog = Some(old);
+                self.apply_new_ui_config(new_cfg);
+            }
+        }
+
+        let (mode, target_lvl, title_opt, text_opt, fade_at, cam_active_now) = {
+            let mut g = self.shared.lock().unwrap();
+            let lvl = f32::from_bits(g.audio_level.load(Ordering::Relaxed));
+            let (tt, txt) = if g.text_dirty {
+                g.text_dirty = false;
+                (Some(g.title_text.clone()), Some(g.display_text.clone()))
+            } else {
+                (None, None)
+            };
+            (g.mode, lvl, tt, txt, g.fade_at, g.camera.is_active())
+        };
+
+        if self.ui_prog.has_draw {
+            let mode_str = match mode {
+                SessionMode::Idle => "idle",
+                SessionMode::Listening => "listening",
+                SessionMode::Thinking => "thinking",
+                SessionMode::Speaking => "speaking",
+            };
+            let st_map = ui_script::make_state_map(
+                self.w,
+                self.h,
+                self.start_time.elapsed().as_secs_f64(),
+                mode_str,
+                cam_active_now,
+                target_lvl,
+            );
+            match self.ui_prog.run_draw(st_map) {
+                Ok(cmds) => self.cached_draw_cmds = cmds,
+                Err(err_msg) => {
+                    self.cached_draw_cmds.clear();
+                    if let Some(prev) = self.prev_ui_prog.take() {
+                        let _ = fs::write(brain::resolve_ui_rhai_path(), &prev.src);
+                        let cfg = prev.config.clone();
+                        self.ui_prog = prev;
+                        self.apply_new_ui_config(cfg);
+                    } else {
+                        let def = UiProgram::compile_and_validate(DEFAULT_UI_RHAI).unwrap();
+                        let cfg = def.config.clone();
+                        self.ui_prog = def;
+                        self.apply_new_ui_config(cfg);
+                    }
+                    let (sp, stop_b, lvl_b) = {
+                        let g = self.shared.lock().unwrap();
+                        (
+                            Arc::clone(&g.speaker),
+                            &g.stop_flag as *const AtomicBool as usize,
+                            &g.audio_level as *const AtomicU32 as usize,
+                        )
+                    };
+                    thread::spawn(move || unsafe {
+                        let msg = format!(
+                            "The UI script hit a runtime error, so I restored the previous UI. {err_msg}"
+                        );
+                        sp.speak_streamed(
+                            &msg,
+                            &*(stop_b as *const AtomicBool),
+                            &*(lvl_b as *const AtomicU32),
+                            |_| {},
+                        );
+                    });
+                }
+            }
+        } else {
+            self.cached_draw_cmds.clear();
+        }
+
+        if target_lvl > self.display_level {
+            self.display_level += (target_lvl - self.display_level) * 0.45;
+        } else {
+            self.display_level += (target_lvl - self.display_level) * 0.18;
+        }
+
+        self.phase += 0.09;
+        let cam_active = self.shared.lock().unwrap().camera.is_active();
+        if cam_active {
+            self.cam_anim_t = (self.cam_anim_t + 0.055).min(1.0);
+        } else {
+            self.cam_anim_t = (self.cam_anim_t - 0.055).max(0.0);
+        }
+        let is_active = mode != SessionMode::Idle;
+        if is_active && !self.was_active {
+            self.title_mask.clear();
+            self.text_mask.clear();
+            match self.anim_mode {
+                AnimMode::Idle => {
+                    self.anim_mode = AnimMode::DotFadeOut;
+                    self.anim_t = 1.0;
+                }
+                AnimMode::DotFadeIn | AnimMode::UnwrapOut => {
+                    self.anim_mode = AnimMode::WrapIn;
+                }
+                _ => {}
+            }
+        } else if !is_active && self.was_active {
+            resume_media_on_orb(&self.shared);
+            if self.anim_mode == AnimMode::DotFadeOut {
+                self.anim_mode = AnimMode::DotFadeIn;
+            } else {
+                self.anim_mode = AnimMode::UnwrapOut;
+                self.anim_t = self.anim_t.max(0.0);
+            }
+        }
+        self.was_active = is_active;
+
+        if let (Some(tt), Some(txt)) = (title_opt, text_opt) {
+            if self.text_mask.is_empty() && (!txt.is_empty() || !tt.is_empty()) {
+                self.refresh_text_colors();
+            }
+            self.title_mask = self.title_raster.rasterize_mask(&tt);
+            self.text_mask = self.raster.rasterize_mask(&txt);
+        }
+
+        let post_fade_alpha = if let Some(deadline) = fade_at {
+            if Instant::now() >= deadline {
+                let over_s = deadline.elapsed().as_secs_f32();
+                (1.0 - over_s / 0.40).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+
+        match self.anim_mode {
+            AnimMode::DotFadeOut => {
+                self.anim_t = (self.anim_t - 0.14).max(0.0);
+                self.set_dot_intensity(self.anim_t * 0.9);
+                if self.anim_t <= 0.01 {
+                    self.set_dot_intensity(0.0);
+                    self.anim_mode = AnimMode::WrapIn;
+                    self.anim_t = 0.0;
+                }
+            }
+            AnimMode::WrapIn => {
+                self.anim_t = (self.anim_t + self.cfg.wrap_speed).min(1.0);
+                let eased = ease_in_out(self.anim_t);
+                self.set_wrap_progress(eased, 0.88, 0.0);
+                if self.anim_t >= 1.0 {
+                    self.anim_mode = AnimMode::Active;
+                    self.refresh_text_colors();
+                    let fbuf = std::mem::take(&mut self.full_buf);
+                    self.composite_glow_and_text(&fbuf, 0.72, post_fade_alpha);
+                    self.full_buf = fbuf;
+                }
+            }
+            AnimMode::Active => {
+                let intensity = match mode {
+                    SessionMode::Speaking => (0.22 + 0.78 * self.display_level).min(1.0),
+                    SessionMode::Listening => (0.72 + 0.28 * self.display_level).min(1.0),
+                    _ => 0.45 + 0.35 * (0.5 + 0.5 * self.phase.sin()),
+                };
+                let fbuf = std::mem::take(&mut self.full_buf);
+                self.composite_glow_and_text(&fbuf, intensity, post_fade_alpha);
+                self.full_buf = fbuf;
+            }
+            AnimMode::UnwrapOut => {
+                self.anim_t = (self.anim_t - self.cfg.wrap_speed).max(0.0);
+                let eased = ease_in_out(self.anim_t);
+                if self.anim_t > 0.01 {
+                    self.set_wrap_progress(eased, 0.85, eased * post_fade_alpha);
+                } else {
+                    self.title_mask.clear();
+                    self.text_mask.clear();
+                    self.set_dot_intensity(0.0);
+                    self.anim_mode = AnimMode::DotFadeIn;
+                    self.anim_t = 0.0;
+                }
+            }
+            AnimMode::DotFadeIn => {
+                self.anim_t = (self.anim_t + 0.12).min(1.0);
+                self.set_dot_intensity(self.anim_t * 0.75);
+                if self.anim_t >= 1.0 {
+                    self.anim_mode = AnimMode::Idle;
+                }
+            }
+            AnimMode::Idle => {
+                let breathe = 0.5 + 0.5 * (self.phase * 0.75).sin();
+                self.set_dot_intensity(0.32 + 0.58 * breathe);
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        self.tray.unregister();
+        resume_media_on_orb(&self.shared);
+        {
+            let g = self.shared.lock().unwrap();
+            g.camera.stop();
+            g.brain.close();
+        }
+        self.raster.destroy();
+        self.title_raster.destroy();
+        unsafe {
+            SelectObject(self.hdc_mem, self.old_bmp);
+            DeleteObject(self.hbmp as HGDIOBJ);
+            DeleteDC(self.hdc_mem);
+            ReleaseDC(null_mut(), self.hdc_scr);
+        }
+    }
+}
+
+static mut STATE_PTR: *mut OverlayState = null_mut();
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_TIMER => {
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    (*STATE_PTR).tick();
+                }
+            }
+            0
+        }
+        tray::WM_TRAYICON => {
+            let ev = lparam as u32;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+                unsafe {
+                    if !STATE_PTR.is_null() {
+                        (*STATE_PTR).show_tray_menu();
+                    }
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    (*STATE_PTR).handle_tray_command(wparam & 0xFFFF);
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            actions::release_all_holds();
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    let mut boxed = Box::from_raw(STATE_PTR);
+                    STATE_PTR = null_mut();
+                    boxed.destroy();
+                }
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn main() {
+    let shared = Arc::new(Mutex::new(SharedState::new()));
+    let brain_warm = {
+        let g = shared.lock().unwrap();
+        Arc::clone(&g.brain)
+    };
+    thread::spawn(move || brain_warm.warmup());
+
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst = GetModuleHandleW(null());
+        let cls_name = to_wide("GlassAssistantRustOverlay");
+        let title = to_wide("Glass Assistant (Rust)");
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+
+        let w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        let ex_style =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            cls_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+        let state = Box::new(OverlayState::new(hwnd, w, h, shared));
+        STATE_PTR = Box::into_raw(state);
+        SetTimer(hwnd, 1, 33, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fast_lane_and_brain_and_tts() {
+        // 1. Fast-lane checks (0s brain wait)
+        match fast_lane::match_fast_lane("what time is it?") {
+            Some(FastOutcome::Reply { text, end_conversation: false, .. }) => {
+                assert!(text.starts_with("It's "), "{text}");
+            }
+            _ => panic!("time fast-lane failed"),
+        }
+        match fast_lane::match_fast_lane("turn back into a dot") {
+            Some(FastOutcome::Reply { end_conversation: true, .. }) => {}
+            _ => panic!("dismiss fast-lane failed"),
+        }
+        assert!(matches!(fast_lane::match_fast_lane("stop"), Some(FastOutcome::StopImmediate)));
+
+        // 2. Brain check (gemini-4-hydrogen-low via agy.exe)
+        let b = AntigravityBrain::new();
+        let res = b.ask("What is 12 times 5?", ScreenMode::Off, "", "", false, false, None, "", "");
+        assert!(
+            res.reply.contains("60") || res.reply.to_lowercase().contains("sixty"),
+            "{}",
+            res.reply
+        );
+        let res_end = b.ask("im done with you for now", ScreenMode::Off, "", "", false, false, None, "", "");
+        assert!(res_end.end_conversation, "{res_end:?}");
+        b.close();
+
+        // 3. Streamed TTS + word progress check (multi-sentence, fast start, synced words)
+        let sp = Arc::new(VoiceSpeaker::new());
+        let stop = AtomicBool::new(false);
+        let lvl = AtomicU32::new(0);
+        let mut progs = Vec::new();
+        let t_tts = Instant::now();
+        let mut first_voice_ms = None;
+        sp.speak_streamed(
+            "The answer is 60. Here is a second sentence so you can see the words appear smoothly in sync.",
+            &stop,
+            &lvl,
+            |p| {
+                if first_voice_ms.is_none() {
+                    first_voice_ms = Some(t_tts.elapsed().as_millis());
+                }
+                progs.push(p);
+            },
+        );
+        assert!(
+            progs.len() >= 4 && *progs.last().unwrap() == 1.0,
+            "expected multi-step word sync progress, got {:?}",
+            progs
+        );
+        println!("First voice progress in {:?} ms, {} ticks", first_voice_ms, progs.len());
+    }
+
+    #[test]
+    fn test_gsmtc_pause_and_resume_lifecycle() {
+        // 1. Paused sessions are left untouched (returns empty list when none playing)
+        let paused = fast_lane::gsmtc_pause_playing();
+        assert!(paused.is_some(), "GSMTC should succeed");
+        assert!(fast_lane::gsmtc_resume_sessions(&[]));
+
+        // 2. SharedState clears paused_media_ids when returning to orb
+        let sh = Arc::new(Mutex::new(SharedState::new()));
+        sh.lock()
+            .unwrap()
+            .paused_media_ids
+            .push("OperaSoftware.OperaGXWebBrowser.1783098447".to_string());
+        resume_media_on_orb(&sh);
+        assert!(sh.lock().unwrap().paused_media_ids.is_empty());
+        thread::sleep(Duration::from_millis(350));
+        // Ensure Opera GX stays paused if it was paused before
+        fast_lane::gsmtc_pause_playing();
+    }
+
+    #[test]
+    fn test_step5_screen_vision_and_actions() {
+        for phrase in [
+            "what window is open",
+            "read this page",
+            "look at my desktop",
+            "what youtube video is this",
+            "open that app",
+            "what's open in my browser",
+            "see my screen",
+            "watch my screen",
+        ] {
+            assert!(
+                brain::needs_screenshot(phrase, ScreenMode::Auto),
+                "expected screenshot for: {phrase}"
+            );
+        }
+        assert!(!brain::needs_screenshot("what time is it", ScreenMode::Auto));
+        assert!(brain::needs_screenshot("hello", ScreenMode::Always));
+        assert!(!brain::needs_screenshot("look at my screen", ScreenMode::Off));
+
+        assert!(matches!(
+            fast_lane::match_fast_lane("walk"),
+            Some(FastOutcome::Actions { .. })
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("sprint"),
+            Some(FastOutcome::Actions { .. })
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("turn left"),
+            Some(FastOutcome::Actions { .. })
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("open inventory"),
+            Some(FastOutcome::Actions { .. })
+        ));
+
+        let b = AntigravityBrain::new();
+        let screen_res = b.ask(
+            "What is visible on my screen right now? Answer briefly.",
+            ScreenMode::Always,
+            "",
+            "",
+            true,
+            false,
+            None,
+            "",
+            "",
+        );
+        assert!(screen_res.used_screen, "screenshot should have been captured");
+        assert!(!screen_res.reply.trim().is_empty(), "empty screen reply");
+        b.close();
+
+        let summary = actions::run_actions(
+            &[
+                brain::BrainAction {
+                    kind: "wait".into(),
+                    seconds: 0.05,
+                    ..Default::default()
+                },
+                brain::BrainAction {
+                    kind: "release_holds".into(),
+                    ..Default::default()
+                },
+            ],
+            None,
+        )
+        .join("; ");
+        assert!(summary.contains("Waited"), "{summary}");
+    }
+
+    #[test]
+    fn test_step6_camera_and_privacy() {
+        assert!(brain::needs_camera_for_question("what am i doing"));
+        assert!(brain::needs_camera_for_question("can you look at this paper"));
+        assert!(brain::needs_camera_for_question("what am i pointing at"));
+        assert!(brain::needs_camera_for_question("highlight this in red"));
+        assert!(!brain::needs_camera_for_question("what time is it"));
+
+        let cam = CameraManager::new();
+        assert!(!cam.is_active(), "camera must be off by default");
+
+        // Hardware check on this laptop (HP True Vision HD)
+        if cam.start() {
+            assert!(cam.is_active());
+            let tmp = std::env::temp_dir().join("glass_test_cam.jpg");
+            assert!(cam.capture_jpeg(&tmp), "capture_jpeg failed");
+            let _ = std::fs::remove_file(&tmp);
+
+            cam.set_point_marker(420, 380);
+            assert_eq!(cam.point_marker(), (420, 380));
+
+            cam.add_highlight_json(r#"{"label":"cup","box_1000":[250,250,650,650],"color_rgb":[255,60,60]}"#);
+            if let Some(frame) = cam.latest_frame() {
+                let hls = cam.track_and_get_highlights(&frame);
+                assert!(!hls.is_empty(), "highlight should be tracked");
+            }
+            cam.clear_highlights();
+
+            // Explicit leave_camera_on keeps camera active on idle
+            cam.set_keep_camera_on(true);
+            apply_camera_privacy_on_idle(&cam);
+            assert!(cam.is_active(), "keep_camera_on should preserve camera on idle");
+
+            // Normal privacy auto-off disables camera on idle
+            cam.set_keep_camera_on(false);
+            apply_camera_privacy_on_idle(&cam);
+            assert!(!cam.is_active(), "privacy auto-off must disable camera");
+        }
+
+        // Brain camera intent checks (no toggle on status question, off intent, leave_camera_on intent)
+        let b = AntigravityBrain::new();
+        let status_res = b.ask("is my camera on?", ScreenMode::Off, "", "", false, false, None, "", "");
+        assert!(!status_res.camera_on && !status_res.camera_off, "{status_res:?}");
+
+        let off_res = b.ask(
+            "you can stop using my camera now",
+            ScreenMode::Off,
+            "",
+            "",
+            false,
+            true,
+            None,
+            "",
+            "",
+        );
+        assert!(off_res.camera_off, "{off_res:?}");
+
+        let leave_res = b.ask(
+            "leave the camera here and you can go away",
+            ScreenMode::Off,
+            "",
+            "",
+            false,
+            true,
+            None,
+            "",
+            "",
+        );
+        assert!(leave_res.keep_camera_on && leave_res.end_conversation, "{leave_res:?}");
+        b.close();
+    }
+
+    #[test]
+    fn test_step7_self_editing() {
+        let ui_path = brain::resolve_ui_rhai_path();
+        assert!(ui_path.exists(), "ui.rhai must resolve: {ui_path:?}");
+        let orig_ui = fs::read_to_string(&ui_path).expect("ui.rhai must exist");
+
+        // Verify resolution works even when CWD is target\release
+        let orig_cwd = std::env::current_dir().unwrap();
+        let release_dir = orig_cwd.join("target").join("release");
+        if release_dir.exists() {
+            std::env::set_current_dir(&release_dir).unwrap();
+            assert_eq!(brain::resolve_ui_rhai_path(), ui_path);
+            std::env::set_current_dir(&orig_cwd).unwrap();
+        }
+
+        // 1. Core file edit must be refused
+        let core_err = validate_ui_rhai_edits(
+            &[brain::CodeEdit {
+                file: "main.rs".into(),
+                target: "orb_radius".into(),
+                replacement: "orb_radius".into(),
+            }],
+            &orig_ui,
+        );
+        assert!(core_err.is_err(), "core file edit must be rejected");
+        assert_eq!(fs::read_to_string(&ui_path).unwrap(), orig_ui);
+
+        // 2. Broken ui.rhai edit must be rejected without saving or crashing
+        let bad_err = validate_ui_rhai_edits(
+            &[brain::CodeEdit {
+                file: "ui.rhai".into(),
+                target: "orb_radius: 22.0,".into(),
+                replacement: "orb_radius: {{{BROKEN,".into(),
+            }],
+            &orig_ui,
+        );
+        assert!(bad_err.is_err(), "syntax error edit must be rejected");
+        assert_eq!(fs::read_to_string(&ui_path).unwrap(), orig_ui);
+
+        // 3. Startup fallback on broken ui.rhai string returns default
+        assert!(UiProgram::compile_and_validate("fn ui_config() { {{{ ").is_err());
+
+        // 4. Valid ui.rhai edit passes, saves, and swaps in memory (same PID)
+        let pid_before = std::process::id();
+        let ok_prog = validate_ui_rhai_edits(
+            &[
+                brain::CodeEdit {
+                    file: "ui.rhai".into(),
+                    target: "camera_size: 180.0,".into(),
+                    replacement: "camera_size: 230.0,".into(),
+                },
+                brain::CodeEdit {
+                    file: "ui.rhai".into(),
+                    target: "camera_shape: \"circle\",".into(),
+                    replacement: "camera_shape: \"rectangle\",".into(),
+                },
+                brain::CodeEdit {
+                    file: "ui.rhai".into(),
+                    target: "glow_enabled: true,".into(),
+                    replacement: "glow_enabled: false,".into(),
+                },
+            ],
+            &orig_ui,
+        )
+        .expect("valid ui.rhai edit should succeed");
+        assert_eq!(ok_prog.config.camera_size, 230.0);
+        assert_eq!(ok_prog.config.camera_shape, "rectangle");
+        assert!(!ok_prog.config.glow_enabled);
+        assert_eq!(std::process::id(), pid_before);
+
+        // 5. Live brain self-edit request from target\release CWD targets ui.rhai and applies cleanly
+        if release_dir.exists() {
+            std::env::set_current_dir(&release_dir).unwrap();
+        }
+        let b = AntigravityBrain::new();
+        let edit_res = b.ask(
+            "make the camera circle bigger",
+            ScreenMode::Off,
+            "",
+            "",
+            false,
+            false,
+            None,
+            &orig_ui,
+            "",
+        );
+        assert!(
+            !edit_res.code_edits.is_empty()
+                && edit_res.code_edits.iter().all(|e| e.file == "ui.rhai"),
+            "brain must emit ui.rhai edit even from target\\release CWD: {:?}",
+            edit_res.code_edits
+        );
+        let applied = validate_ui_rhai_edits(&edit_res.code_edits, &orig_ui)
+            .expect("brain code_edits must apply cleanly to ui.rhai");
+        assert!(
+            applied.config.camera_size > 180.0,
+            "expected bigger camera_size, got {}",
+            applied.config.camera_size
+        );
+        b.close();
+        let _ = std::env::set_current_dir(&orig_cwd);
+    }
+
+    #[test]
+    fn test_step7_programmable_ui_diamond_widget_and_sandbox() {
+        let ui_path = brain::resolve_ui_rhai_path();
+        let orig_ui = fs::read_to_string(&ui_path).expect("ui.rhai must exist");
+
+        // 1. Sandbox: infinite loop in ui_draw must be aborted cleanly by max_operations
+        let inf_err = validate_ui_rhai_edits(
+            &[brain::CodeEdit {
+                file: "ui.rhai".into(),
+                target: "fn ui_draw(s) {\r\n}".into(),
+                replacement: "fn ui_draw(s) { loop {} }".into(),
+            }],
+            &orig_ui,
+        );
+        let inf_err = if inf_err.is_err() {
+            inf_err
+        } else {
+            validate_ui_rhai_edits(
+                &[brain::CodeEdit {
+                    file: "ui.rhai".into(),
+                    target: "fn ui_draw(s) {\n}".into(),
+                    replacement: "fn ui_draw(s) { loop {} }".into(),
+                }],
+                &orig_ui,
+            )
+        };
+        assert!(inf_err.is_err(), "infinite loop must be rejected by sandbox");
+        assert_eq!(fs::read_to_string(&ui_path).unwrap(), orig_ui);
+
+        // 1b. Harmless Rhai variations: missing trailing semicolon, int bounds in clamp, 5-arg draw_diamond
+        let relaxed_src = format!(
+            "{}\n",
+            orig_ui.replace(
+                "fn ui_draw(s) {\r\n}",
+                "fn ui_draw(s) { let v = clamp(0.5, 0, 1); draw_diamond(s.w * 0.5, s.h * 0.5, 40 * v, 60, rgba(255, 212, 78, 220)) }"
+            ).replace(
+                "fn ui_draw(s) {\n}",
+                "fn ui_draw(s) { let v = clamp(0.5, 0, 1); draw_diamond(s.w * 0.5, s.h * 0.5, 40 * v, 60, rgba(255, 212, 78, 220)) }"
+            )
+        );
+        let relaxed_prog = UiProgram::compile_and_validate(&relaxed_src)
+            .expect("harmless Rhai variations should validate cleanly");
+        assert!(
+            !relaxed_prog
+                .run_draw(ui_script::make_state_map(1920, 1080, 1.0, "idle", false, 0.0))
+                .unwrap()
+                .is_empty()
+        );
+
+        let b = AntigravityBrain::new();
+        let pid_before = std::process::id();
+
+        // 1c. Self-repair loop: deliberately bad initial edit logs to ui_edit.log and brain self-repairs
+        let bad_initial = vec![brain::CodeEdit {
+            file: "ui.rhai".into(),
+            target: "fn ui_draw(s) {".into(),
+            replacement: "fn ui_draw(s) { nonexistent_fn();".into(),
+        }];
+        let (repaired_prog, _) = apply_or_repair_ui_edits(
+            &b,
+            "put a glowing golden diamond in the centre of my screen",
+            &bad_initial,
+            "Done.".to_string(),
+            &orig_ui,
+            ScreenMode::Off,
+            false,
+            None,
+        )
+        .expect("self-repair loop should fix bad initial edit");
+        assert!(b.runtime_dir().join("ui_edit.log").exists(), "rejection must be logged");
+        assert!(
+            !repaired_prog
+                .run_draw(ui_script::make_state_map(1920, 1080, 1.0, "idle", false, 0.0))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Fresh live-brain requests phrased differently
+        for phrase in [
+            "put a glowing golden diamond right in the centre of my screen",
+            "add a spinning ring around the middle of the screen",
+            "draw a subtle crosshair in the center",
+            "make a small clock widget at the top right",
+        ] {
+            let res = b.ask(phrase, ScreenMode::Off, "", "", false, false, None, &orig_ui, "");
+            assert!(
+                !res.code_edits.is_empty() && res.code_edits.iter().all(|e| e.file == "ui.rhai"),
+                "edit for '{phrase}' must target ui.rhai: {:?}",
+                res.code_edits
+            );
+            let (prog, _) = apply_or_repair_ui_edits(
+                &b,
+                phrase,
+                &res.code_edits,
+                res.reply,
+                &orig_ui,
+                ScreenMode::Off,
+                false,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("'{phrase}' failed even after self-repair: {e}"));
+            let cmds = prog
+                .run_draw(ui_script::make_state_map(1920, 1080, 1.0, "idle", false, 0.0))
+                .expect("ui_draw must run cleanly");
+            assert!(!cmds.is_empty(), "'{phrase}' must emit draw commands");
+        }
+        assert_eq!(std::process::id(), pid_before);
+        b.close();
+    }
+
+    #[test]
+    fn test_step8_profiles_and_save_location() {
+        let frozen_repo_ui = fs::read_to_string(brain::resolve_ui_rhai_path()).unwrap();
+
+        // 1. Simulate fresh user with no save folder chosen yet (nothing written to C:)
+        let temp_root = std::env::temp_dir().join("glass_step8_test_user_dir");
+        let _ = fs::remove_dir_all(&temp_root);
+        unsafe { std::env::set_var("GLASS_RUST_USER_DIR", &temp_root); }
+
+        // Default startup source is frozen default
+        assert_eq!(profiles::load_startup_ui_source(), profiles::FROZEN_DEFAULT_UI_RHAI);
+
+        // 2. Customize + save first profile ("blue one")
+        let blue_src = profiles::FROZEN_DEFAULT_UI_RHAI.replace("orb_r: 255.0,", "orb_r: 80.0,");
+        profiles::save_working_customization(&temp_root, &blue_src, "blue orb").unwrap();
+        let saved1 = profiles::save_profile(&temp_root, "blue one", &blue_src).unwrap();
+        assert_eq!(saved1, "blue one");
+
+        // 3. Make unsaved change -> discard -> reverts to "blue one" without overwriting it
+        let unsaved_src = blue_src.replace("camera_size: 180.0,", "camera_size: 260.0,");
+        profiles::save_working_customization(&temp_root, &unsaved_src, "big cam").unwrap();
+        let (discarded_src, discard_msg) = profiles::discard_unsaved();
+        assert!(discard_msg.contains("blue one"), "{discard_msg}");
+        assert_eq!(discarded_src, blue_src);
+
+        // 4. Save second profile ("diamond mode"), list, switch, and verify startup auto-load
+        let diam_src = profiles::FROZEN_DEFAULT_UI_RHAI.replace("orb_radius: 22.0,", "orb_radius: 34.0,");
+        profiles::save_profile(&temp_root, "diamond mode", &diam_src).unwrap();
+        let list_msg = profiles::list_profiles_text();
+        assert!(list_msg.contains("default") && list_msg.contains("blue one") && list_msg.contains("diamond mode"), "{list_msg}");
+
+        // Switch to blue one -> simulate restart -> auto-loads blue one
+        let (sw_src, _) = profiles::switch_profile("blue one").unwrap();
+        assert_eq!(sw_src, blue_src);
+        assert_eq!(profiles::load_startup_ui_source(), blue_src);
+
+        // Reset to default -> auto-loads frozen default
+        let (def_src, _) = profiles::reset_to_default();
+        assert_eq!(def_src, profiles::FROZEN_DEFAULT_UI_RHAI);
+        assert_eq!(profiles::load_startup_ui_source(), profiles::FROZEN_DEFAULT_UI_RHAI);
+
+        // Frozen repo ui.rhai untouched
+        assert_eq!(fs::read_to_string(brain::resolve_ui_rhai_path()).unwrap(), frozen_repo_ui);
+
+        unsafe { std::env::remove_var("GLASS_RUST_USER_DIR"); }
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_tray_icon_registration() {
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let cls = to_wide("GlassTrayTestClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: hinst,
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!hwnd.is_null(), "test hwnd creation failed");
+            let mut tray = TrayIcon::register(hwnd);
+            assert!(tray.is_registered(), "tray icon must register in Windows system tray");
+            tray.unregister();
+            assert!(!tray.is_registered(), "tray icon must unregister cleanly on quit");
+            DestroyWindow(hwnd);
+        }
+    }
+}
