@@ -2,15 +2,24 @@ import asyncio
 import base64
 import ctypes
 import ctypes.wintypes as wintypes
+import importlib.util
+import json
 import math
+import os
+import py_compile
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 import tkinter as tk
+from tkinter import filedialog
+import winreg
 
 import cv2
 import edge_tts
@@ -19,7 +28,7 @@ import numpy as np
 import pystray
 import sounddevice as sd
 import speech_recognition as sr
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
 
 from actions import (
     KNOWN_FOLDERS,
@@ -120,6 +129,163 @@ _END_CONVERSATION_PHRASES = (
 
 
 _LOG_PATH = Path(tempfile.gettempdir()) / "siri_agy_helper" / "glass_assistant.log"
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_APP_DIR = Path(os.environ.get("GLASS_DEFAULT_DIR") or APP_DIR)
+_REG_SUBKEY = r"Software\GlassAssistant"
+
+
+def _get_user_data_dir() -> Path | None:
+    env_dir = os.environ.get("GLASS_USER_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _REG_SUBKEY) as key:
+            val, _ = winreg.QueryValueEx(key, "DataDir")
+            if val and str(val).strip():
+                return Path(str(val).strip())
+    except OSError:
+        pass
+    return None
+
+
+def _set_user_data_dir(path: Path | None) -> None:
+    if os.environ.get("GLASS_USER_DIR") is not None and path is not None:
+        os.environ["GLASS_USER_DIR"] = str(path)
+        return
+    if path is None:
+        os.environ.pop("GLASS_USER_DIR", None)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _REG_SUBKEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, "DataDir")
+        except OSError:
+            pass
+        return
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _REG_SUBKEY) as key:
+        winreg.SetValueEx(key, "DataDir", 0, winreg.REG_SZ, str(path))
+
+
+def _data_paths(base: Path | None = None) -> tuple[Path | None, Path | None, Path | None, Path | None, Path | None]:
+    d = base if base is not None else _get_user_data_dir()
+    if d is None:
+        return (None, None, None, None, None)
+    bdir = d / "backup"
+    return (d / "settings.json", d / "history.jsonl", d / "code", bdir, bdir / "pending_verify.flag")
+
+
+_MOVE_CUSTOM_PHRASES = (
+    "move my customizations",
+    "move customizations",
+    "change save location",
+    "change customization location",
+    "change customization folder",
+)
+
+
+def _wants_move_customizations(text: str) -> bool:
+    cleaned = " ".join(text.strip().lower().strip(".,!?-").split())
+    return any(p in cleaned for p in _MOVE_CUSTOM_PHRASES)
+
+def _load_ui_module() -> tuple[object, str]:
+    """Load user's custom ui.py if present and valid; otherwise fall back to frozen default ui.py."""
+    default_ui = DEFAULT_APP_DIR / "ui.py"
+    _, _, user_code_dir, _, _ = _data_paths()
+    custom_ui = (user_code_dir / "ui.py") if user_code_dir is not None else None
+    if custom_ui is not None and custom_ui.exists():
+        try:
+            spec = importlib.util.spec_from_file_location("glass_ui_custom", str(custom_ui))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(mod)
+            return (mod, "")
+        except Exception as exc:
+            _log_event(f"ui_custom_fallback: {exc!r}")
+            spec = importlib.util.spec_from_file_location("glass_ui_default", str(default_ui))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(mod)
+            return (mod, "Your custom ui.py had an error, so I fell back to the default UI.")
+    spec = importlib.util.spec_from_file_location("glass_ui_default", str(default_ui))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    return (mod, "")
+
+
+_DEFAULT_UI, _ = _load_ui_module()
+DEFAULT_SETTINGS = _DEFAULT_UI.DEFAULT_SETTINGS
+_clamp_rgb = _DEFAULT_UI.clamp_rgb
+_clamp_settings = _DEFAULT_UI.clamp_settings
+_lerp_hex = _DEFAULT_UI.lerp_hex
+
+
+def _load_active_profile_name() -> str:
+    base = _get_user_data_dir()
+    if base is None:
+        return "default"
+    ap = base / "active_profile.json"
+    if ap.exists():
+        try:
+            data = json.loads(ap.read_text(encoding="utf-8"))
+            name = str(data.get("active") or "default").strip()
+            return name or "default"
+        except Exception:
+            pass
+    return "default"
+
+
+def _save_active_profile_name(name: str) -> None:
+    base = _get_user_data_dir()
+    if base is None:
+        return
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "active_profile.json").write_text(json.dumps({"active": name}), encoding="utf-8")
+
+
+def _profile_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug or "custom"
+
+
+def _load_settings() -> dict:
+    base = _get_user_data_dir()
+    if base is not None:
+        active = _load_active_profile_name()
+        if active.lower() != "default":
+            pfile = base / "profiles" / f"{_profile_slug(active)}.json"
+            if pfile.exists():
+                try:
+                    pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                    if isinstance(pdata.get("settings"), dict):
+                        return _clamp_settings(pdata["settings"])
+                except Exception:
+                    pass
+    return dict(DEFAULT_SETTINGS)
+
+
+def _save_settings(settings: dict) -> dict:
+    clamped = _clamp_settings(settings)
+    base = _get_user_data_dir()
+    if base is None:
+        return clamped
+    base.mkdir(parents=True, exist_ok=True)
+    settings_path = base / "settings.json"
+    tmp = settings_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(clamped, indent=2), encoding="utf-8")
+    tmp.replace(settings_path)
+    return clamped
+
+
+def _append_history(kind: str, data: object) -> None:
+    _, history_path, _, _, _ = _data_paths()
+    if history_path is None:
+        return
+    try:
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "data": data}
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
 
 
 def _log_event(msg: str) -> None:
@@ -193,6 +359,19 @@ _CAMERA_VIEW_PHRASES = (
 )
 
 
+_KEEP_CAMERA_PHRASES = (
+    "leave the camera",
+    "leave camera",
+    "keep the camera",
+    "keep camera",
+)
+
+
+def _wants_keep_camera(text: str) -> bool:
+    cleaned = " ".join(text.strip().lower().strip(".,!?-").split())
+    return any(p in cleaned for p in _KEEP_CAMERA_PHRASES)
+
+
 def _needs_camera_view(text: str) -> bool:
     cleaned = " ".join(text.strip().lower().strip(".,!?-").split())
     return any(p in cleaned for p in _CAMERA_VIEW_PHRASES)
@@ -202,6 +381,49 @@ def _is_visual_question(text: str) -> bool:
     raw = text.strip()
     cleaned = " ".join(raw.lower().strip(".,!?-").split())
     return "?" in raw or cleaned.startswith(("what", "who", "where", "how", "describe", "tell me what"))
+
+
+_TIME_PHRASES = (
+    "what time is it",
+    "what's the time",
+    "whats the time",
+    "tell me the time",
+    "current time",
+)
+_DATE_PHRASES = (
+    "what day is it",
+    "what's the date",
+    "whats the date",
+    "what is today's date",
+    "what is the date",
+)
+_MEDIA_PAUSE_PHRASES = (
+    "pause",
+    "pause video",
+    "pause the video",
+    "pause music",
+    "pause media",
+)
+_MEDIA_RESUME_PHRASES = (
+    "resume",
+    "resume video",
+    "resume the video",
+    "unpause",
+    "play video",
+    "play the video",
+)
+_FAST_DISMISS_PHRASES = (
+    "turn back into a dot",
+    "you can go now",
+    "im done with you for now",
+    "i'm done with you for now",
+    "thats all thanks",
+    "that's all thanks",
+    "bye",
+    "goodbye",
+    "good bye",
+    "see you",
+)
 
 
 def _match_camera_command(text: str) -> str | None:
@@ -314,6 +536,21 @@ foreach ($s in $mgr.GetSessions()) {{
     return out is not None
 
 
+def _gsmtc_play_any() -> bool:
+    """Resume any currently paused GSMTC session."""
+    body = """
+foreach ($s in $mgr.GetSessions()) {
+    $pb = $s.GetPlaybackInfo()
+    if ($pb.PlaybackStatus -ne 'Playing') {
+        $ok = Await ($s.TryPlayAsync()) ([bool])
+        if ($ok) { Write-Output $s.SourceAppUserModelId }
+    }
+}
+"""
+    out = _run_gsmtc_ps(body)
+    return bool(out)
+
+
 def _mute_system_output(mute: bool) -> int | None:
     """Mute or unmute default Windows audio output; returns previous mute state (0/1) or None."""
     try:
@@ -377,14 +614,6 @@ def _ensure_single_instance() -> object | None:
     return mutex
 
 
-def _lerp_hex(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> str:
-    t = max(0.0, min(1.0, t))
-    r = int(round(c1[0] + (c2[0] - c1[0]) * t))
-    g = int(round(c1[1] + (c2[1] - c1[1]) * t))
-    b = int(round(c1[2] + (c2[2] - c1[2]) * t))
-    return f"#{r:02x}{g:02x}{b:02x}"
-
-
 class VoiceSpeaker:
     def __init__(self) -> None:
         self._stop_event = threading.Event()
@@ -400,6 +629,16 @@ class VoiceSpeaker:
     def stop(self) -> None:
         self._stop_event.set()
 
+    @staticmethod
+    def _split_sentences(text: str) -> list[str]:
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
+        return parts or ([text] if text else [])
+
+    def _synth_edge_tts(self, text: str, idx: int) -> Path:
+        mp3_path = self._temp_dir / f"tts_{idx % 8}.mp3"
+        asyncio.run(edge_tts.Communicate(text, VOICE_NAME, rate="+12%").save(str(mp3_path)))
+        return mp3_path
+
     def speak(
         self,
         text: str,
@@ -412,14 +651,61 @@ class VoiceSpeaker:
 
         self._stop_event.clear()
         self._speaking = True
-        self._counter += 1
-        mp3_path = self._temp_dir / f"tts_{self._counter % 4}.mp3"
+        sentences = self._split_sentences(cleaned)
+        total_words = max(1, len(cleaned.split()))
 
         try:
-            asyncio.run(edge_tts.Communicate(cleaned, VOICE_NAME, rate="+12%").save(str(mp3_path)))
-            if self._stop_event.is_set():
+            if len(sentences) == 1:
+                self._counter += 1
+                mp3_path = self._synth_edge_tts(sentences[0], self._counter)
+                if not self._stop_event.is_set():
+                    self._play_mp3_blocking(mp3_path, on_level, on_progress)
                 return
-            self._play_mp3_blocking(mp3_path, on_level, on_progress)
+
+            # Pipeline TTS synthesis: start speaking sentence 1 immediately while 2..N synthesize
+            base_idx = self._counter + 1
+            self._counter += len(sentences)
+            ready_q: queue.Queue[tuple[int, Path | None]] = queue.Queue()
+
+            def _prefetch() -> None:
+                for i in range(1, len(sentences)):
+                    if self._stop_event.is_set():
+                        break
+                    try:
+                        p = self._synth_edge_tts(sentences[i], base_idx + i)
+                        ready_q.put((i, p))
+                    except Exception:
+                        ready_q.put((i, None))
+
+            prefetch_t = threading.Thread(target=_prefetch, daemon=True)
+            prefetch_t.start()
+
+            cum_words = 0
+            for i, sent in enumerate(sentences):
+                if self._stop_event.is_set():
+                    break
+                sent_words = max(1, len(sent.split()))
+                if i == 0:
+                    mp3_path = self._synth_edge_tts(sent, base_idx)
+                else:
+                    idx_got, mp3_path = ready_q.get()
+                    while idx_got != i and not self._stop_event.is_set():
+                        idx_got, mp3_path = ready_q.get()
+
+                if self._stop_event.is_set():
+                    break
+
+                def _sent_progress(local_p: float, cw: int = cum_words, sw: int = sent_words) -> None:
+                    if on_progress:
+                        on_progress(min(1.0, (cw + local_p * sw) / total_words))
+
+                if mp3_path is not None:
+                    self._play_mp3_blocking(mp3_path, on_level, _sent_progress)
+                else:
+                    self._fallback_windows_tts(sent)
+                cum_words += sent_words
+                if on_progress and not self._stop_event.is_set():
+                    on_progress(min(1.0, cum_words / total_words))
         except Exception:
             if not self._stop_event.is_set():
                 self._fallback_windows_tts(cleaned)
@@ -483,223 +769,6 @@ class VoiceSpeaker:
         )
 
 
-class _BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [
-        ("BlendOp", ctypes.c_byte),
-        ("BlendFlags", ctypes.c_byte),
-        ("SourceConstantAlpha", ctypes.c_ubyte),
-        ("AlphaFormat", ctypes.c_ubyte),
-    ]
-
-
-class _BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
-
-
-class DivineGoldenGlow:
-    """Click-through per-pixel alpha golden holy-light gradient bleeding inward from screen edges."""
-
-    def __init__(self, parent: tk.Tk, width: int, height: int) -> None:
-        self.w = width
-        self.h = height
-        self.current_alpha = -1
-
-        self.win = tk.Toplevel(parent)
-        self.win.overrideredirect(True)
-        self.win.geometry(f"{width}x{height}+0+0")
-        self.win.attributes("-topmost", True)
-        self.win.update_idletasks()
-
-        self.hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
-        u32 = ctypes.windll.user32
-        ex = u32.GetWindowLongPtrW(self.hwnd, -20)
-        u32.SetWindowLongPtrW(
-            self.hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080
-        )
-        u32.SetWindowDisplayAffinity(self.hwnd, 0x00000011)
-
-        # Build soft inward golden gradient at 1/2 resolution, then upscale cleanly
-        sw = max(2, width // 2)
-        sh = max(2, height // 2)
-        glow_depth = max(22.0, min(sw, sh) * 0.065)
-
-        xs = np.arange(sw, dtype=np.float32)
-        ys = np.arange(sh, dtype=np.float32)
-        dx = np.minimum(xs, (sw - 1) - xs)[None, :]
-        dy = np.minimum(ys, (sh - 1) - ys)[:, None]
-
-        tx = np.clip(1.0 - dx / glow_depth, 0.0, 1.0)
-        ty = np.clip(1.0 - dy / glow_depth, 0.0, 1.0)
-        edge_t = 1.0 - (1.0 - tx) * (1.0 - ty)
-        falloff = edge_t ** 2.8
-
-        # Bright holy white-gold at the very edge -> warm radiant gold bleeding inward -> 0 at center
-        alpha_f = np.clip(falloff * 235.0, 0.0, 255.0)
-        r_f = np.full((sh, sw), 255.0, dtype=np.float32)
-        g_f = np.broadcast_to(188.0 + 54.0 * (edge_t ** 3.0), (sh, sw))
-        b_f = np.broadcast_to(42.0 + 138.0 * (edge_t ** 4.0), (sh, sw))
-
-        self._half_rgba = np.empty((sh, sw, 4), dtype=np.uint8)
-        self._half_rgba[..., 0] = r_f.astype(np.uint8)
-        self._half_rgba[..., 1] = g_f.astype(np.uint8)
-        self._half_rgba[..., 2] = b_f.astype(np.uint8)
-        self._half_rgba[..., 3] = alpha_f.astype(np.uint8)
-        self._half_alpha_f = alpha_f
-        # Normalized progress [0..1] from bottom-right corner to top-left corner along both edges
-        self._half_prog = (((sw - 1) - xs)[None, :] + ((sh - 1) - ys)[:, None]) / float(
-            max(1, (sw - 1) + (sh - 1))
-        )
-        self._full_raw = self._rgba_to_premul_bgra_bytes(self._half_rgba)
-        self._dot_raw = self._build_dot_bgra_bytes(width, height)
-        self._mode = "none"  # "full" | "partial" | "dot" | "none"
-
-        gdi32 = ctypes.windll.gdi32
-        u32.GetDC.argtypes = [wintypes.HWND]
-        u32.GetDC.restype = wintypes.HDC
-        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-        u32.ReleaseDC.restype = ctypes.c_int
-        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-        gdi32.CreateCompatibleDC.restype = wintypes.HDC
-        gdi32.DeleteDC.argtypes = [wintypes.HDC]
-        gdi32.DeleteDC.restype = wintypes.BOOL
-        gdi32.CreateDIBSection.argtypes = [
-            wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD
-        ]
-        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
-        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-        gdi32.SelectObject.restype = wintypes.HGDIOBJ
-        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        gdi32.DeleteObject.restype = wintypes.BOOL
-        u32.UpdateLayeredWindow.argtypes = [
-            wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE),
-            wintypes.HDC, ctypes.POINTER(wintypes.POINT), wintypes.COLORREF, ctypes.c_void_p, wintypes.DWORD,
-        ]
-        u32.UpdateLayeredWindow.restype = wintypes.BOOL
-
-        self._hdc_scr = u32.GetDC(None)
-        self._hdc_mem = gdi32.CreateCompatibleDC(self._hdc_scr)
-        bmi = _BITMAPINFOHEADER(
-            ctypes.sizeof(_BITMAPINFOHEADER), width, -height, 1, 32, 0, 0, 0, 0, 0, 0
-        )
-        bits = ctypes.c_void_p()
-        self._hbmp = gdi32.CreateDIBSection(
-            self._hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
-        )
-        self._bits = bits
-        ctypes.memmove(self._bits, self._full_raw, len(self._full_raw))
-        self._old_bmp = gdi32.SelectObject(self._hdc_mem, self._hbmp)
-        self.set_intensity(0.0)
-
-    def _rgba_to_premul_bgra_bytes(self, half_rgba: np.ndarray) -> bytes:
-        img = Image.fromarray(half_rgba, mode="RGBA").resize(
-            (self.w, self.h), Image.Resampling.BILINEAR
-        )
-        arr = np.array(img, dtype=np.uint16)
-        a16 = arr[..., 3:4]
-        bgra = np.empty((self.h, self.w, 4), dtype=np.uint8)
-        bgra[..., 0] = (arr[..., 2:3] * a16 // 255).astype(np.uint8)[..., 0]
-        bgra[..., 1] = (arr[..., 1:2] * a16 // 255).astype(np.uint8)[..., 0]
-        bgra[..., 2] = (arr[..., 0:1] * a16 // 255).astype(np.uint8)[..., 0]
-        bgra[..., 3] = arr[..., 3].astype(np.uint8)
-        return bgra.tobytes()
-
-    def _build_dot_bgra_bytes(self, width: int, height: int) -> bytes:
-        """Pre-bake a full-screen premultiplied BGRA buffer with only the glowing holy-gold corner orb."""
-        buf = np.zeros((height, width, 4), dtype=np.uint8)
-        cx, cy = width - 22, height - 58
-        rad = 22
-        y0, y1 = max(0, cy - rad), min(height, cy + rad + 1)
-        x0, x1 = max(0, cx - rad), min(width, cx + rad + 1)
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        dist = np.hypot(xx - cx, yy - cy).astype(np.float32)
-
-        t = np.clip(1.0 - dist / float(rad), 0.0, 1.0)
-        # Soft radiant halo + bright white-gold core
-        halo_a = (t ** 2.6) * 210.0
-        core_t = np.clip(1.0 - dist / 6.0, 0.0, 1.0)
-        core_a = (core_t ** 1.4) * 255.0
-        alpha = np.clip(np.maximum(halo_a, core_a), 0.0, 255.0)
-
-        r = np.full_like(alpha, 255.0)
-        g = np.clip(188.0 + 62.0 * (core_t ** 1.2), 0.0, 255.0)
-        b = np.clip(40.0 + 165.0 * (core_t ** 1.4), 0.0, 255.0)
-
-        buf[y0:y1, x0:x1, 0] = (b * alpha / 255.0).astype(np.uint8)
-        buf[y0:y1, x0:x1, 1] = (g * alpha / 255.0).astype(np.uint8)
-        buf[y0:y1, x0:x1, 2] = (r * alpha / 255.0).astype(np.uint8)
-        buf[y0:y1, x0:x1, 3] = alpha.astype(np.uint8)
-        return buf.tobytes()
-
-    def set_wrap_progress(self, eased_t: float, intensity: float = 0.88) -> None:
-        """Render the two symmetric holy-light gradient streams up to `eased_t` in [0, 1]."""
-        feather = 0.12
-        head = eased_t * (1.0 + feather)
-        mask = np.clip((head - self._half_prog) / feather, 0.0, 1.0)
-        partial = self._half_rgba.copy()
-        partial[..., 3] = (self._half_alpha_f * mask).astype(np.uint8)
-        raw_bytes = self._rgba_to_premul_bgra_bytes(partial)
-        ctypes.memmove(self._bits, raw_bytes, len(raw_bytes))
-        self._mode = "partial"
-        self.current_alpha = -1
-        self.set_intensity(intensity)
-
-    def set_dot_intensity(self, intensity: float) -> None:
-        if self._mode != "dot":
-            ctypes.memmove(self._bits, self._dot_raw, len(self._dot_raw))
-            self._mode = "dot"
-            self.current_alpha = -1
-        self.set_intensity(intensity)
-
-    def set_full_intensity(self, intensity: float) -> None:
-        if self._mode != "full":
-            ctypes.memmove(self._bits, self._full_raw, len(self._full_raw))
-            self._mode = "full"
-            self.current_alpha = -1
-        self.set_intensity(intensity)
-
-    def set_intensity(self, intensity: float) -> None:
-        alpha = max(0, min(255, int(round(intensity * 255))))
-        if alpha == self.current_alpha:
-            return
-        self.current_alpha = alpha
-        pt_dst = wintypes.POINT(0, 0)
-        sz = wintypes.SIZE(self.w, self.h)
-        pt_src = wintypes.POINT(0, 0)
-        bf = _BLENDFUNCTION(0, 0, alpha, 1)
-        ctypes.windll.user32.UpdateLayeredWindow(
-            self.hwnd,
-            self._hdc_scr,
-            ctypes.byref(pt_dst),
-            ctypes.byref(sz),
-            self._hdc_mem,
-            ctypes.byref(pt_src),
-            0,
-            ctypes.byref(bf),
-            2,
-        )
-
-    def close(self) -> None:
-        try:
-            ctypes.windll.gdi32.SelectObject(self._hdc_mem, self._old_bmp)
-            ctypes.windll.gdi32.DeleteObject(self._hbmp)
-            ctypes.windll.gdi32.DeleteDC(self._hdc_mem)
-            ctypes.windll.user32.ReleaseDC(0, self._hdc_scr)
-        except Exception:
-            pass
-
-
 class GoldenOverlayApp(tk.Tk):
     """Click-through fullscreen holy-gold glow + 4-second top-left text overlay."""
 
@@ -735,29 +804,47 @@ class GoldenOverlayApp(tk.Tk):
         self._hwnd = 0
         self._last_external_hwnd: int | None = None
         self._toast_seq = 0
+        self._toast_unwrap_sync = False
         self._pending_toast: tuple[str, str, int] | None = None
         self._tray_icon: pystray.Icon | None = None
         self._anim_mode = "idle"  # idle | wrap_in | active | unwrap_out
         self._anim_t = 0.0
         self._was_active = False
 
+        self.settings = _load_settings()
+        self.active_profile_name = _load_active_profile_name()
+        self._has_unsaved_custom = False
+        self._awaiting_profile_save_name = False
         self.camera_active = False
+        self.keep_camera_on = False
         self._cam_cap = None
         self._cam_frame_bgr = None
         self._cam_lock = threading.Lock()
-        self._cam_photo = None
-        self._cam_preview_w = 220
-        self._cam_preview_h = 165
+        self._cam_last_rgb = None
+        self._cam_preview_w = int(self.settings["camera_size"])
+        self._cam_preview_h = int(self.settings["camera_size"])
+        self._cam_anim_mode = "hidden"  # hidden | growing | open | shrinking
+        self._cam_anim_t = 0.0
+        self._cam_loop_running = False
+        self._cam_point_xy: tuple[int, int] = (-1, -1)
+        self._cam_highlights: list[dict] = []
         self._paused_media_ids: list[str] = []
 
+        self._ui_mod, self._ui_fallback_msg = _load_ui_module()
         self._setup_overlay()
         self._build_canvas()
+        self._apply_settings(self.settings, save=False)
         self._start_tray()
 
-        self._show_toast("Ready", "Press F8 to talk · Right-click tray icon for Mic/Vision modes")
+        if self._ui_fallback_msg:
+            self._show_toast("UI Fallback", self._ui_fallback_msg)
+            threading.Thread(target=lambda m=self._ui_fallback_msg: self.speaker.speak(m), daemon=True).start()
+        else:
+            self._show_toast("Ready", "Press F8 to talk · Right-click tray icon for Mic/Vision modes")
         self.after(30, self._drain_ui_queue)
         self.after(45, self._animate_glow)
         self.after(60, self._poll_hotkeys)
+        self.after(2000, self._clear_pending_verify)
 
     def _setup_overlay(self) -> None:
         self.title(WINDOW_TITLE)
@@ -791,7 +878,13 @@ class GoldenOverlayApp(tk.Tk):
         self.canvas.pack(fill="both", expand=True)
 
         # Divine golden holy-light inward gradient overlay + glowing corner orb (per-pixel alpha)
-        self.glow = DivineGoldenGlow(self, self.screen_w, self.screen_h)
+        try:
+            self.glow = self._ui_mod.DivineGoldenGlow(self, self.screen_w, self.screen_h)
+        except Exception as exc:
+            _log_event(f"ui_glow_fallback: {exc!r}")
+            self._ui_mod = _DEFAULT_UI
+            self._ui_fallback_msg = "Your custom ui.py had a runtime error, so I fell back to the default UI."
+            self.glow = _DEFAULT_UI.DivineGoldenGlow(self, self.screen_w, self.screen_h)
 
         # Top-left floating text only (inset at x=70, y=110; adaptive contrast + 1px shadow)
         self._toast_title_shadow = self.canvas.create_text(
@@ -829,61 +922,26 @@ class GoldenOverlayApp(tk.Tk):
             state="hidden",
         )
 
-        # Small golden-framed camera preview + privacy indicator in bottom-right (hidden while camera is OFF)
-        px = max(24, self.screen_w - self._cam_preview_w - 28)
-        py = max(24, self.screen_h - self._cam_preview_h - 58)
-        self._cam_outer_border = self.canvas.create_rectangle(
-            px - 3, py - 3, px + self._cam_preview_w + 3, py + self._cam_preview_h + 3,
-            fill="#14110b",
-            outline="#ffd966",
-            width=3,
-            state="hidden",
-        )
-        self._cam_image_item = self.canvas.create_image(
-            px, py, anchor="nw", state="hidden"
-        )
-        self._cam_inner_border = self.canvas.create_rectangle(
-            px, py, px + self._cam_preview_w, py + self._cam_preview_h,
-            outline="#fff2b2",
-            width=1,
-            state="hidden",
-        )
-        self._cam_badge_bg = self.canvas.create_rectangle(
-            px + 8, py + 8, px + 118, py + 27,
-            fill="#16120b",
-            outline="#ffd966",
-            width=1,
-            state="hidden",
-        )
-        self._cam_badge_dot = self.canvas.create_oval(
-            px + 14, py + 13, px + 22, py + 21,
-            fill="#ffe680",
-            outline="",
-            state="hidden",
-        )
-        self._cam_badge_text = self.canvas.create_text(
-            px + 28, py + 17,
-            anchor="w",
-            text="CAM WATCHING",
-            fill="#ffd966",
-            font=("Segoe UI", 8, "bold"),
-            state="hidden",
-        )
-        self._cam_items = (
-            self._cam_outer_border,
-            self._cam_image_item,
-            self._cam_inner_border,
-            self._cam_badge_bg,
-            self._cam_badge_dot,
-            self._cam_badge_text,
-        )
-        self._cam_point_ring = self.canvas.create_oval(
-            0, 0, 0, 0, outline="#ffd966", width=2, state="hidden"
-        )
-        self._cam_point_dot = self.canvas.create_oval(
-            0, 0, 0, 0, fill="#fff6c7", outline="", state="hidden"
-        )
-        self._cam_point_items = (self._cam_point_ring, self._cam_point_dot)
+        try:
+            self.cam_preview = self._ui_mod.GoldenCameraPreview(
+                self,
+                self.screen_w,
+                self.screen_h,
+                self._cam_preview_w,
+                self._cam_preview_h,
+                int(self.settings.get("camera_offset_x", 22)),
+                int(self.settings.get("camera_offset_y", 92)),
+                str(self.settings.get("camera_shape", "circle")),
+                tuple(self.settings.get("glow_color_rgb", [255, 188, 42])),
+                bool(self.settings.get("glow_enabled", True)),
+            )
+        except Exception as exc:
+            _log_event(f"ui_cam_fallback: {exc!r}")
+            self._ui_mod = _DEFAULT_UI
+            self._ui_fallback_msg = "Your custom ui.py had a runtime error, so I fell back to the default UI."
+            self.cam_preview = _DEFAULT_UI.GoldenCameraPreview(
+                self, self.screen_w, self.screen_h, self._cam_preview_w, self._cam_preview_h
+            )
 
     def _start_tray(self) -> None:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -928,14 +986,362 @@ class GoldenOverlayApp(tk.Tk):
             return ("#8a5a05", "#161412", "#f7f4ec")
         return ("#ffd966", "#fff8eb", "#110f0c")
 
+    def _clear_pending_verify(self) -> None:
+        _, _, _, _, pending_flag = _data_paths()
+        if pending_flag is not None and pending_flag.exists():
+            try:
+                pending_flag.unlink()
+            except OSError:
+                pass
+
+    def _pick_folder_on_ui(self, title: str) -> Path | None:
+        done_ev = threading.Event()
+        chosen: list[str] = []
+
+        def _ask() -> None:
+            try:
+                sel = filedialog.askdirectory(parent=self, title=title)
+                chosen.append(sel or "")
+            finally:
+                done_ev.set()
+
+        if threading.current_thread() is threading.main_thread():
+            _ask()
+        else:
+            self._ui(_ask)
+            done_ev.wait(timeout=120.0)
+        val = chosen[0].strip() if chosen else ""
+        return Path(val) if val else None
+
+    def _prompt_user_data_dir(self, prompt_msg: str, title: str = "Choose Glass Assistant Customization Folder") -> Path | None:
+        self._ui(lambda m=prompt_msg: self._show_toast("Glass Assistant", m))
+        self.speaker.speak(prompt_msg)
+        picked = self._pick_folder_on_ui(title)
+        if picked is not None:
+            picked.mkdir(parents=True, exist_ok=True)
+            _set_user_data_dir(picked)
+        return picked
+
+    def _move_customizations(self) -> tuple[bool, bool, str]:
+        """Ask user for a new folder and move existing customization data there. Returns (ok, needs_restart, msg)."""
+        old_dir = _get_user_data_dir()
+        new_dir = self._prompt_user_data_dir(
+            "Where should I move your customizations? Please pick a folder.",
+            "Move Glass Assistant Customizations",
+        )
+        if new_dir is None:
+            return (False, False, "Cancelled — your save location stayed the same.")
+        if old_dir is not None and old_dir.resolve() != new_dir.resolve():
+            for name in ("settings.json", "history.jsonl", "active_profile.json", "profiles", "code", "backup"):
+                src = old_dir / name
+                dst = new_dir / name
+                if src.exists():
+                    if dst.exists():
+                        if dst.is_dir():
+                            shutil.rmtree(dst, ignore_errors=True)
+                        else:
+                            dst.unlink()
+                    shutil.move(str(src), str(dst))
+        _set_user_data_dir(new_dir)
+        return (True, False, f"Moved your customizations to {new_dir}.")
+
+    def _apply_settings(self, patch: dict, save: bool = True) -> None:
+        merged = dict(self.settings)
+        merged.update(patch or {})
+        self.settings = _save_settings(merged) if save else _clamp_settings(merged)
+        if save and patch:
+            _append_history("settings", patch)
+
+        sz = int(self.settings["camera_size"])
+        ox = int(self.settings.get("camera_offset_x", 22))
+        oy = int(self.settings.get("camera_offset_y", 92))
+        new_shape = str(self.settings.get("camera_shape", "circle"))
+        shape_changed = new_shape != self.cam_preview.shape
+        self.cam_preview.shape = new_shape
+        self.cam_preview.glow_rgb = tuple(self.settings["glow_color_rgb"])
+        self.cam_preview.glow_enabled = bool(self.settings.get("glow_enabled", True))
+        if shape_changed or sz != self._cam_preview_w or ox != self.cam_preview.offset_x or oy != self.cam_preview.offset_y:
+            self._cam_preview_w = sz
+            self._cam_preview_h = int(round(sz * 0.75)) if new_shape == "rectangle" else sz
+            self.cam_preview.resize(sz, ox, oy)
+
+        tx = int(self.settings["toast_x"])
+        ty = int(self.settings["toast_y"])
+        tfont = str(self.settings.get("toast_font", "Segoe UI"))
+        tsize = int(self.settings.get("toast_size", 11))
+        self.canvas.coords(self._toast_title_shadow, tx + 1, ty + 1)
+        self.canvas.coords(self._toast_body_shadow, tx + 1, ty + 22)
+        self.canvas.coords(self._toast_title, tx, ty)
+        self.canvas.coords(self._toast_body, tx, ty + 21)
+        self.canvas.itemconfigure(self._toast_title_shadow, font=(tfont, max(8, tsize - 1), "bold"))
+        self.canvas.itemconfigure(self._toast_title, font=(tfont, max(8, tsize - 1), "bold"))
+        self.canvas.itemconfigure(self._toast_body_shadow, font=(tfont, tsize, "bold"))
+        self.canvas.itemconfigure(self._toast_body, font=(tfont, tsize, "bold"))
+
+        self.glow.rebuild(
+            float(self.settings["glow_reach_ratio"]),
+            tuple(self.settings["glow_color_rgb"]),
+            tuple(self.settings["orb_color_rgb"]),
+            int(self.settings.get("orb_size", 22)),
+            bool(self.settings.get("glow_enabled", True)),
+        )
+
+    def _reload_ui_module(self) -> str:
+        """Hot-reload ui.py (custom or default) on the Tk main thread with zero flicker."""
+        if threading.current_thread() is not threading.main_thread():
+            ev = threading.Event()
+            res: list[str] = [""]
+
+            def _do() -> None:
+                try:
+                    res[0] = self._reload_ui_module()
+                finally:
+                    ev.set()
+
+            self._ui(_do)
+            ev.wait(timeout=5.0)
+            return res[0]
+
+        new_mod, fb_msg = _load_ui_module()
+        try:
+            new_glow = new_mod.DivineGoldenGlow(self, self.screen_w, self.screen_h)
+            new_cam = new_mod.GoldenCameraPreview(
+                self,
+                self.screen_w,
+                self.screen_h,
+                int(self.settings["camera_size"]),
+                int(self.settings["camera_size"]),
+                int(self.settings.get("camera_offset_x", 22)),
+                int(self.settings.get("camera_offset_y", 92)),
+                str(self.settings.get("camera_shape", "circle")),
+                tuple(self.settings["glow_color_rgb"]),
+                bool(self.settings.get("glow_enabled", True)),
+            )
+        except Exception as exc:
+            _log_event(f"ui_reload_fallback: {exc!r}")
+            new_mod = _DEFAULT_UI
+            new_glow = _DEFAULT_UI.DivineGoldenGlow(self, self.screen_w, self.screen_h)
+            new_cam = _DEFAULT_UI.GoldenCameraPreview(
+                self, self.screen_w, self.screen_h, int(self.settings["camera_size"]), int(self.settings["camera_size"])
+            )
+            fb_msg = "Your custom ui.py had an error, so I fell back to the default UI."
+
+        # Copy active glow mode & intensity onto new layered windows BEFORE closing old ones (zero flicker)
+        old_mode = getattr(self.glow, "_mode", "none")
+        old_alpha = max(0.0, getattr(self.glow, "current_alpha", 0) / 255.0)
+        old_glow = self.glow
+        old_cam = self.cam_preview
+
+        self._ui_mod = new_mod
+        self.glow = new_glow
+        self.cam_preview = new_cam
+        self._apply_settings(self.settings, save=False)
+        if old_mode == "full" and old_alpha > 0:
+            self.glow.set_full_intensity(old_alpha)
+        elif old_mode == "dot" and old_alpha > 0:
+            self.glow.set_dot_intensity(old_alpha)
+
+        old_glow.close()
+        old_cam.close()
+        try:
+            old_glow.win.destroy()
+            old_cam.win.destroy()
+        except Exception:
+            pass
+        return fb_msg
+
+    def _apply_code_edits(self, edits: list[dict]) -> tuple[bool, str]:
+        """Backup user ui.py, apply exact edits into USER_CODE_DIR/ui.py ONLY, syntax-check, and restore on failure."""
+        allowed = {"ui.py"}
+        settings_path, _, user_code_dir, backup_dir, pending_flag = _data_paths()
+        if user_code_dir is None or backup_dir is None or pending_flag is None:
+            return (False, "No customization folder selected.")
+        user_code_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        ufile = user_code_dir / "ui.py"
+        if not ufile.exists():
+            shutil.copy2(DEFAULT_APP_DIR / "ui.py", ufile)
+        shutil.copy2(ufile, backup_dir / "ui.py")
+        if settings_path is not None and settings_path.exists():
+            shutil.copy2(settings_path, backup_dir / "settings.json")
+
+        def _restore() -> None:
+            bak = backup_dir / "ui.py"
+            if bak.exists():
+                shutil.copy2(bak, user_code_dir / "ui.py")
+            bak_s = backup_dir / "settings.json"
+            if bak_s.exists() and settings_path is not None:
+                shutil.copy2(bak_s, settings_path)
+
+        try:
+            for item in edits:
+                fname = str(item.get("file") or "")
+                target = str(item.get("target") or "")
+                replacement = str(item.get("replacement") or "")
+                if fname not in allowed or not target:
+                    raise ValueError(f"Only ui.py may be edited, not {fname}")
+                content = ufile.read_text(encoding="utf-8")
+                if target not in content:
+                    raise ValueError(f"Target snippet not found in {fname}")
+                ufile.write_text(content.replace(target, replacement, 1), encoding="utf-8")
+
+            py_compile.compile(str(ufile), doraise=True)
+            _append_history("code_edits", edits)
+            fb_msg = self._reload_ui_module()
+            if fb_msg:
+                _restore()
+                self._reload_ui_module()
+                return (False, fb_msg)
+            return (True, "")
+        except Exception as exc:
+            _restore()
+            return (False, str(exc))
+
+    def _reset_to_default(self) -> bool:
+        """Clear user customizations and restore default settings + default ui.py."""
+        settings_path, _, user_code_dir, _, pending_flag = _data_paths()
+        _append_history("reset", "default")
+        if settings_path is not None and settings_path.exists():
+            try:
+                settings_path.unlink()
+            except OSError:
+                pass
+        had_custom_code = user_code_dir is not None and user_code_dir.exists()
+        if had_custom_code and user_code_dir is not None:
+            shutil.rmtree(user_code_dir, ignore_errors=True)
+        if pending_flag is not None and pending_flag.exists():
+            try:
+                pending_flag.unlink()
+            except OSError:
+                pass
+        self._apply_settings(DEFAULT_SETTINGS, save=False)
+        if had_custom_code:
+            self._reload_ui_module()
+        return False
+
+    def _save_profile(self, name: str) -> str:
+        clean_name = " ".join(name.strip().strip(".,!?-").split())
+        if not clean_name or clean_name.lower() == "default":
+            clean_name = f"custom {time.strftime('%H%M')}"
+        base = _get_user_data_dir()
+        if base is None:
+            base = self._prompt_user_data_dir("Where should I save your customizations? Please pick a folder.")
+            if base is None:
+                return "Cancelled — I didn't save that profile."
+        pdir = base / "profiles"
+        pdir.mkdir(parents=True, exist_ok=True)
+        slug = _profile_slug(clean_name)
+        _, _, user_code_dir, _, _ = _data_paths(base)
+        has_code = user_code_dir is not None and user_code_dir.exists()
+        if has_code and user_code_dir is not None:
+            pcode = pdir / f"{slug}_code"
+            if pcode.exists():
+                shutil.rmtree(pcode, ignore_errors=True)
+            shutil.copytree(user_code_dir, pcode)
+        pfile = pdir / f"{slug}.json"
+        pfile.write_text(
+            json.dumps({"name": clean_name, "settings": self.settings, "has_code": has_code}, indent=2),
+            encoding="utf-8",
+        )
+        _save_active_profile_name(clean_name)
+        self.active_profile_name = clean_name
+        self._has_unsaved_custom = False
+        _append_history("profile_save", {"name": clean_name, "settings": self.settings})
+        return f"Saved profile as {clean_name}."
+
+    def _discard_unsaved_custom(self) -> tuple[bool, str]:
+        self._has_unsaved_custom = False
+        _, needs_restart, _ = self._switch_profile(self.active_profile_name)
+        return (needs_restart, f"Discarded unsaved changes and went back to {self.active_profile_name}.")
+
+    def _switch_profile(self, query: str) -> tuple[bool, bool, str]:
+        """Switch to 'default' or a saved named profile. Returns (found, needs_restart, reply)."""
+        q = " ".join(query.strip().lower().strip(".,!?-").split())
+        base = _get_user_data_dir()
+        _, _, user_code_dir, _, _ = _data_paths(base)
+
+        if not q or "default" in q:
+            if base is not None:
+                _save_active_profile_name("default")
+            self.active_profile_name = "default"
+            self._has_unsaved_custom = False
+            had_code = user_code_dir is not None and user_code_dir.exists()
+            if had_code and user_code_dir is not None:
+                shutil.rmtree(user_code_dir, ignore_errors=True)
+            self._ui(lambda: self._apply_settings(DEFAULT_SETTINGS, save=False))
+            if had_code:
+                self._ui(self._reload_ui_module)
+            return (True, False, "Switched back to default.")
+
+        if base is None or not (base / "profiles").exists():
+            return (False, False, "You don't have any saved profiles yet.")
+
+        pfiles = sorted((base / "profiles").glob("*.json"))
+        match_data = None
+        match_slug = ""
+        for pf in pfiles:
+            try:
+                pdata = json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pname = str(pdata.get("name") or pf.stem.replace("_", " ")).strip()
+            pl = pname.lower()
+            if pl == q or q in pl or pl in q:
+                match_data = pdata
+                match_slug = pf.stem
+                break
+        if match_data is None:
+            return (False, False, f"I couldn't find a profile called {query}.")
+
+        target_name = str(match_data.get("name") or match_slug)
+        target_settings = _clamp_settings(match_data.get("settings") or {})
+        _save_active_profile_name(target_name)
+        self.active_profile_name = target_name
+        self._has_unsaved_custom = False
+        self._ui(lambda s=target_settings: self._apply_settings(s, save=False))
+
+        pcode = base / "profiles" / f"{match_slug}_code"
+        if match_data.get("has_code") and pcode.exists() and user_code_dir is not None:
+            if user_code_dir.exists():
+                shutil.rmtree(user_code_dir, ignore_errors=True)
+            shutil.copytree(pcode, user_code_dir)
+            self._ui(self._reload_ui_module)
+        elif user_code_dir is not None and user_code_dir.exists():
+            shutil.rmtree(user_code_dir, ignore_errors=True)
+            self._ui(self._reload_ui_module)
+
+        return (True, False, f"Switched to {target_name}.")
+
+    def _list_profiles_text(self) -> str:
+        base = _get_user_data_dir()
+        names = ["default"]
+        if base is not None and (base / "profiles").exists():
+            for pf in sorted((base / "profiles").glob("*.json")):
+                try:
+                    pdata = json.loads(pf.read_text(encoding="utf-8"))
+                    names.append(str(pdata.get("name") or pf.stem.replace("_", " ")))
+                except Exception:
+                    pass
+        if len(names) == 1:
+            return "You only have the default profile so far."
+        return f"Your profiles are {', '.join(names)}. Currently using {self.active_profile_name}."
+
+    def _restart_self(self) -> None:
+        self._on_close()
+        _, _, user_code_dir, _, _ = _data_paths()
+        target_dir = user_code_dir if (user_code_dir is not None and (user_code_dir / "app.py").exists()) else DEFAULT_APP_DIR
+        env = dict(os.environ)
+        env["GLASS_DEFAULT_DIR"] = str(DEFAULT_APP_DIR)
+        subprocess.Popen([sys.executable, str(target_dir / "app.py")], cwd=str(target_dir), env=env)
+
     def _sample_top_left_bg(self) -> tuple[float, tuple[int, int, int]]:
         try:
             with mss.mss() as sct:
                 mon = sct.monitors[1]
                 shot = sct.grab(
                     {
-                        "left": mon["left"] + 70,
-                        "top": mon["top"] + 110,
+                        "left": mon["left"] + int(self.settings.get("toast_x", 70)),
+                        "top": mon["top"] + int(self.settings.get("toast_y", 110)),
                         "width": min(460, mon["width"] - 70),
                         "height": min(85, mon["height"] - 110),
                     }
@@ -969,6 +1375,9 @@ class GoldenOverlayApp(tk.Tk):
 
         lum, bg_rgb = self._sample_top_left_bg()
         title_col, body_col, shadow_col = self._pick_toast_palette(lum)
+        tc = self.settings.get("toast_color_rgb") or []
+        if isinstance(tc, list) and len(tc) == 3:
+            body_col = f"#{int(tc[0]):02x}{int(tc[1]):02x}{int(tc[2]):02x}"
         self._toast_colors = (title_col, body_col, shadow_col, bg_rgb)
 
         for item, txt, col in (
@@ -1004,14 +1413,7 @@ class GoldenOverlayApp(tk.Tk):
             return
         self._step_toast_fade(seq, 0)
 
-    def _step_toast_fade(self, seq: int, step: int) -> None:
-        if seq != self._toast_seq:
-            return
-        steps = 10
-        if step >= steps:
-            self._hide_toast_if_current(seq)
-            return
-        t = (step + 1) / steps
+    def _apply_toast_fade(self, t: float) -> None:
         title_col, body_col, shadow_col, bg_rgb = getattr(
             self, "_toast_colors", ("#ffd966", "#fff8eb", "#110f0c", (17, 15, 12))
         )
@@ -1024,6 +1426,15 @@ class GoldenOverlayApp(tk.Tk):
             self.canvas.itemconfigure(
                 item, fill=_lerp_hex(self._hex_to_rgb(hex_col), bg_rgb, t)
             )
+
+    def _step_toast_fade(self, seq: int, step: int) -> None:
+        if seq != self._toast_seq:
+            return
+        steps = 10
+        if step >= steps:
+            self._hide_toast_if_current(seq)
+            return
+        self._apply_toast_fade((step + 1) / steps)
         self.after(40, lambda s=seq, n=step + 1: self._step_toast_fade(s, n))
 
     def _hide_toast_if_current(self, seq: int) -> None:
@@ -1056,21 +1467,27 @@ class GoldenOverlayApp(tk.Tk):
 
         is_active = self.vision_active or self.state_mode in ("listening", "thinking", "speaking")
         if is_active and not self._was_active:
+            self._toast_unwrap_sync = False
             if self._anim_mode == "idle":
                 self._anim_mode = "dot_fade_out"
                 self._anim_t = 1.0
             elif self._anim_mode in ("dot_fade_in", "unwrap_out"):
                 self._anim_mode = "wrap_in"
         elif not is_active and self._was_active:
-            if self.camera_active:
+            if self.camera_active and not self.keep_camera_on:
                 self._stop_camera()
             self._resume_media_on_orb()
+            self._pending_toast = None
+            self._toast_seq += 1
             if self._anim_mode == "dot_fade_out":
+                self._hide_toast_if_current(self._toast_seq)
+                self._toast_unwrap_sync = False
                 self._anim_mode = "dot_fade_in"
             else:
+                self._toast_unwrap_sync = True
                 self._anim_mode = "unwrap_out"
                 self._anim_t = max(0.0, self._anim_t)
-        if not is_active and self.camera_active:
+        if not is_active and self.camera_active and not self.keep_camera_on:
             self._stop_camera()
         self._was_active = is_active
 
@@ -1083,7 +1500,7 @@ class GoldenOverlayApp(tk.Tk):
                 self._anim_t = 0.0
 
         elif self._anim_mode == "wrap_in":
-            self._anim_t = min(1.0, self._anim_t + 0.034)
+            self._anim_t = min(1.0, self._anim_t + 0.034 * float(self.settings["anim_speed"]))
             eased = self._ease_in_out(self._anim_t)
             self.glow.set_wrap_progress(eased, intensity=0.88)
             if self._anim_t >= 1.0:
@@ -1104,12 +1521,17 @@ class GoldenOverlayApp(tk.Tk):
             self.glow.set_full_intensity(intensity)
 
         elif self._anim_mode == "unwrap_out":
-            self._anim_t = max(0.0, self._anim_t - 0.034)
+            self._anim_t = max(0.0, self._anim_t - 0.034 * float(self.settings["anim_speed"]))
             eased = self._ease_in_out(self._anim_t)
             if self._anim_t > 0.01:
                 self.glow.set_wrap_progress(eased, intensity=0.85)
+                if self._toast_unwrap_sync:
+                    self._apply_toast_fade(1.0 - eased)
             else:
                 self.glow.set_dot_intensity(0.0)
+                if self._toast_unwrap_sync:
+                    self._hide_toast_if_current(self._toast_seq)
+                    self._toast_unwrap_sync = False
                 self._anim_mode = "dot_fade_in"
                 self._anim_t = 0.0
 
@@ -1199,6 +1621,8 @@ class GoldenOverlayApp(tk.Tk):
     def _stop_camera(self) -> None:
         with self._cam_lock:
             self.camera_active = False
+            self.keep_camera_on = False
+            self._cam_highlights.clear()
             cap = self._cam_cap
             self._cam_cap = None
             self._cam_frame_bgr = None
@@ -1224,15 +1648,22 @@ class GoldenOverlayApp(tk.Tk):
         return True
 
     def _show_camera_preview(self) -> None:
-        for item in self._cam_items:
-            self.canvas.itemconfigure(item, state="normal")
-            self.canvas.tag_raise(item)
-        self._update_camera_preview()
+        if self._cam_anim_mode in ("hidden", "shrinking"):
+            self._cam_anim_mode = "growing"
+        if not self._cam_loop_running:
+            self._cam_loop_running = True
+            self._update_camera_preview()
 
     def _hide_camera_preview(self) -> None:
-        for item in self._cam_items + self._cam_point_items:
-            self.canvas.itemconfigure(item, state="hidden")
-        self._cam_photo = None
+        self._cam_point_xy = (-1, -1)
+        if self._cam_anim_mode in ("growing", "open"):
+            self._cam_anim_mode = "shrinking"
+            if not self._cam_loop_running:
+                self._cam_loop_running = True
+                self._update_camera_preview()
+        elif self._cam_anim_mode == "hidden":
+            self.cam_preview.hide()
+            self._cam_last_rgb = None
 
     def _set_camera_point_marker(self, x_1000: int, y_1000: int) -> None:
         if (
@@ -1242,36 +1673,135 @@ class GoldenOverlayApp(tk.Tk):
             or x_1000 > 1000
             or y_1000 > 1000
         ):
-            for item in self._cam_point_items:
-                self.canvas.itemconfigure(item, state="hidden")
+            self._cam_point_xy = (-1, -1)
             return
-        px = max(24, self.screen_w - self._cam_preview_w - 28)
-        py = max(24, self.screen_h - self._cam_preview_h - 58)
-        mx = px + (x_1000 / 1000.0) * self._cam_preview_w
-        my = py + (y_1000 / 1000.0) * self._cam_preview_h
-        self.canvas.coords(self._cam_point_ring, mx - 8, my - 8, mx + 8, my + 8)
-        self.canvas.coords(self._cam_point_dot, mx - 3, my - 3, mx + 3, my + 3)
-        for item in self._cam_point_items:
-            self.canvas.itemconfigure(item, state="normal")
-            self.canvas.tag_raise(item)
+        self._cam_point_xy = (x_1000, y_1000)
 
-    def _update_camera_preview(self) -> None:
-        if not self.camera_active:
+    def _add_camera_highlight(self, hl_dict: dict) -> None:
+        box = hl_dict.get("box_1000")
+        if not isinstance(box, list) or len(box) != 4:
             return
+        try:
+            x0, y0, x1, y1 = [max(0.0, min(1.0, float(v) / 1000.0)) for v in box]
+        except (TypeError, ValueError):
+            return
+        if x1 <= x0 + 0.02 or y1 <= y0 + 0.02:
+            return
+        col = _clamp_rgb(hl_dict.get("color_rgb"), [255, 80, 80])
+        label = str(hl_dict.get("label") or "object")
+
         with self._cam_lock:
             frame = None if self._cam_frame_bgr is None else self._cam_frame_bgr.copy()
-        if frame is not None:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            img = Image.fromarray(rgb).resize(
-                (self._cam_preview_w, self._cam_preview_h), Image.Resampling.BILINEAR
+            tpl = None
+            tw, th = 320, 240
+            if frame is not None:
+                small = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
+                tx0 = max(0, min(tw - 14, int(round(x0 * tw))))
+                ty0 = max(0, min(th - 14, int(round(y0 * th))))
+                tx1 = max(tx0 + 12, min(tw, int(round(x1 * tw))))
+                ty1 = max(ty0 + 12, min(th, int(round(y1 * th))))
+                tpl = small[ty0:ty1, tx0:tx1].copy()
+            self._cam_highlights.append(
+                {
+                    "label": label,
+                    "color": (col[0], col[1], col[2]),
+                    "box_norm": [x0, y0, x1, y1],
+                    "tpl": tpl,
+                    "tw": tw,
+                    "th": th,
+                }
             )
-            self._cam_photo = ImageTk.PhotoImage(img)
-            self.canvas.itemconfigure(self._cam_image_item, image=self._cam_photo)
 
+    def _track_camera_highlights(self, frame_bgr: np.ndarray) -> list[tuple[tuple[float, float, float, float], tuple[int, int, int]]]:
+        """Track active highlights using local-window template matching and map to 1:1 circle coords."""
+        if not self._cam_highlights:
+            return []
+        fh, fw = frame_bgr.shape[:2]
+        side = min(fw, fh)
+        sx0 = (fw - side) / 2.0
+        sy0 = (fh - side) / 2.0
+
+        out: list[tuple[tuple[float, float, float, float], tuple[int, int, int]]] = []
+        small_cache: dict[tuple[int, int], np.ndarray] = {}
+        for hl in self._cam_highlights:
+            bx0, by0, bx1, by1 = hl["box_norm"]
+            tpl = hl.get("tpl")
+            tw, th = hl["tw"], hl["th"]
+            if tpl is not None and tpl.size > 0:
+                if (tw, th) not in small_cache:
+                    small_cache[(tw, th)] = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                small = small_cache[(tw, th)]
+                t_h, t_w = tpl.shape[:2]
+                cx = (bx0 + bx1) * 0.5 * tw
+                cy = (by0 + by1) * 0.5 * th
+                rx0 = max(0, int(cx - tw * 0.35))
+                ry0 = max(0, int(cy - th * 0.35))
+                rx1 = min(tw, int(cx + tw * 0.35))
+                ry1 = min(th, int(cy + th * 0.35))
+                roi = small[ry0:ry1, rx0:rx1]
+                if roi.shape[0] >= t_h and roi.shape[1] >= t_w:
+                    res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                    if max_val >= 0.42:
+                        nx0 = (rx0 + max_loc[0]) / float(tw)
+                        ny0 = (ry0 + max_loc[1]) / float(th)
+                        nx1 = nx0 + t_w / float(tw)
+                        ny1 = ny0 + t_h / float(th)
+                        hl["box_norm"] = [
+                            0.65 * nx0 + 0.35 * bx0,
+                            0.65 * ny0 + 0.35 * by0,
+                            0.65 * nx1 + 0.35 * bx1,
+                            0.65 * ny1 + 0.35 * by1,
+                        ]
+                        bx0, by0, bx1, by1 = hl["box_norm"]
+
+            # Map full-frame 0..1 box into preview coords (full FOV for rectangle, 1:1 crop otherwise)
+            if self.cam_preview.shape == "rectangle":
+                sq_x0, sq_y0, sq_x1, sq_y1 = bx0, by0, bx1, by1
+            else:
+                sq_x0 = max(0.0, min(1.0, (bx0 * fw - sx0) / float(side)))
+                sq_y0 = max(0.0, min(1.0, (by0 * fh - sy0) / float(side)))
+                sq_x1 = max(0.0, min(1.0, (bx1 * fw - sx0) / float(side)))
+                sq_y1 = max(0.0, min(1.0, (by1 * fh - sy0) / float(side)))
+            if sq_x1 > sq_x0 + 0.02 and sq_y1 > sq_y0 + 0.02:
+                out.append(((sq_x0, sq_y0, sq_x1, sq_y1), hl["color"]))
+        return out
+
+    def _update_camera_preview(self) -> None:
+        if self._cam_anim_mode == "hidden":
+            self._cam_loop_running = False
+            return
+
+        if self._cam_anim_mode == "growing":
+            self._cam_anim_t = min(1.0, self._cam_anim_t + 0.055)
+            if self._cam_anim_t >= 1.0:
+                self._cam_anim_mode = "open"
+        elif self._cam_anim_mode == "shrinking":
+            self._cam_anim_t = max(0.0, self._cam_anim_t - 0.055)
+            if self._cam_anim_t <= 0.0:
+                self._cam_anim_mode = "hidden"
+                self._cam_loop_running = False
+                self.cam_preview.hide()
+                self._cam_last_rgb = None
+                return
+
+        hl_draw: list[tuple[tuple[float, float, float, float], tuple[int, int, int]]] = []
+        if self.camera_active:
+            with self._cam_lock:
+                frame = None if self._cam_frame_bgr is None else self._cam_frame_bgr.copy()
+            if frame is not None:
+                self._cam_last_rgb = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                hl_draw = self._track_camera_highlights(frame)
+
+        e = self._ease_in_out(self._cam_anim_t)
+        cur_w = max(14, int(round(14 + (self._cam_preview_w - 14) * e)))
+        cur_h = max(14, int(round(14 + (self._cam_preview_h - 14) * e)))
         pulse = 0.5 + 0.5 * math.sin(self.phase * 1.4)
-        dot_col = _lerp_hex((168, 122, 20), (255, 240, 145), pulse)
-        self.canvas.itemconfigure(self._cam_badge_dot, fill=dot_col)
-        self.after(60, self._update_camera_preview)
+
+        src = self._cam_last_rgb or Image.new("RGB", (cur_w, cur_h), (24, 19, 11))
+        pt = self._cam_point_xy if (self.camera_active and e >= 0.8) else (-1, -1)
+        self.cam_preview.render(src, cur_w, cur_h, pulse, pt, hl_draw if e >= 0.8 else None)
+        self.after(40, self._update_camera_preview)
 
     def _resume_media_on_orb(self) -> None:
         ids = self._paused_media_ids
@@ -1296,6 +1826,7 @@ class GoldenOverlayApp(tk.Tk):
             except Exception:
                 pass
         self.glow.close()
+        self.cam_preview.close()
         self.destroy()
 
     def _cycle_screen_mode(self) -> None:
@@ -1628,6 +2159,73 @@ class GoldenOverlayApp(tk.Tk):
                 self._speak_reply(user_text, "Camera is off.", [], expect_reply=False, end_conversation=True, user_text=user_text)
                 return
 
+            if cleaned_user in _TIME_PHRASES:
+                now = datetime.now()
+                reply = f"It's {now.strftime('%I:%M %p').lstrip('0')}."
+                self._speak_reply(user_text, reply, [], expect_reply=False, user_text=user_text)
+                return
+            if cleaned_user in _DATE_PHRASES:
+                now = datetime.now()
+                reply = f"Today is {now.strftime('%A, %B')} {now.day}."
+                self._speak_reply(user_text, reply, [], expect_reply=False, user_text=user_text)
+                return
+            if cleaned_user in _MEDIA_PAUSE_PHRASES:
+                self._paused_media_ids.clear()
+                _gsmtc_pause_playing()
+                self._speak_reply(user_text, "Paused.", [], expect_reply=False, user_text=user_text)
+                return
+            if cleaned_user in _MEDIA_RESUME_PHRASES:
+                if self._paused_media_ids:
+                    ids = list(self._paused_media_ids)
+                    self._paused_media_ids.clear()
+                    _gsmtc_resume_sessions(ids)
+                else:
+                    _gsmtc_play_any()
+                self._speak_reply(user_text, "Resumed.", [], expect_reply=False, user_text=user_text)
+                return
+            if cleaned_user in _FAST_DISMISS_PHRASES:
+                self._speak_reply(
+                    user_text,
+                    "Talk to you later.",
+                    [],
+                    expect_reply=False,
+                    end_conversation=True,
+                    user_text=user_text,
+                )
+                return
+
+            if self._awaiting_profile_save_name:
+                self._awaiting_profile_save_name = False
+                if cleaned_user in ("cancel", "never mind", "nevermind", "stop", "discard"):
+                    self._speak_reply(user_text, "Cancelled saving profile.", [], expect_reply=False, user_text=user_text)
+                else:
+                    msg = self._save_profile(user_text)
+                    self._speak_reply(user_text, msg, [], expect_reply=False, user_text=user_text)
+                return
+
+            if self._has_unsaved_custom and cleaned_user in ("discard", "throw it away", "undo", "never mind", "nevermind"):
+                d_restart, d_msg = self._discard_unsaved_custom()
+                self._speak_reply(user_text, d_msg, [], expect_reply=False, user_text=user_text, restart_after=d_restart)
+                return
+
+            if cleaned_user in ("vision on", "see my screen", "watch my screen", "allow screen", "screen vision on"):
+                self.screen_mode_idx = 1  # always
+                self._speak_reply(user_text, "Screen vision is on.", [], expect_reply=True, user_text=user_text)
+                return
+            if cleaned_user in ("vision off", "screen vision off", "stop seeing my screen"):
+                self.screen_mode_idx = 2  # off
+                self._speak_reply(user_text, "Screen vision is off.", [], expect_reply=False, user_text=user_text)
+                return
+            if cleaned_user in ("vision auto", "screen vision auto"):
+                self.screen_mode_idx = 0  # auto
+                self._speak_reply(user_text, "Screen vision set to auto.", [], expect_reply=True, user_text=user_text)
+                return
+
+            if _wants_move_customizations(user_text):
+                _, mv_restart, mv_msg = self._move_customizations()
+                self._speak_reply(user_text, mv_msg, [], expect_reply=False, user_text=user_text, restart_after=mv_restart)
+                return
+
             instant = _match_instant_command(user_text)
             if instant is not None:
                 inst_reply, inst_actions = instant
@@ -1700,10 +2298,60 @@ class GoldenOverlayApp(tk.Tk):
                     last_actions = actions
                 expect_reply = bool(result.get("expect_reply", False))
                 end_conversation = bool(result.get("end_conversation", False))
+                needs_restart = False
+                if result.get("reset_to_default"):
+                    needs_restart = self._reset_to_default()
+                else:
+                    settings_patch = result.get("settings_patch") or {}
+                    code_edits = result.get("code_edits") or []
+                    wants_custom = (isinstance(settings_patch, dict) and bool(settings_patch)) or (
+                        isinstance(code_edits, list) and bool(code_edits)
+                    )
+                    if wants_custom and _get_user_data_dir() is None:
+                        picked = self._prompt_user_data_dir(
+                            "Where should I save your customizations? Please pick a folder."
+                        )
+                        if picked is None:
+                            wants_custom = False
+                            reply = "Okay, I didn't save any customizations."
+                    if wants_custom:
+                        self._has_unsaved_custom = True
+                        if isinstance(settings_patch, dict) and settings_patch:
+                            self._ui(lambda p=settings_patch: self._apply_settings(p, save=True))
+                        if isinstance(code_edits, list) and code_edits:
+                            ok_edit, err_edit = self._apply_code_edits(code_edits)
+                            if not ok_edit:
+                                reply = f"I couldn't apply that code change safely: {err_edit}"
+                    pa = result.get("profile_action")
+                    if isinstance(pa, dict):
+                        act = str(pa.get("action") or "").lower()
+                        pname = str(pa.get("name") or "").strip()
+                        if act == "save":
+                            if pname:
+                                reply = self._save_profile(pname)
+                            else:
+                                self._awaiting_profile_save_name = True
+                                reply = "What should I name this profile?"
+                                expect_reply = True
+                        elif act == "discard":
+                            needs_restart, reply = self._discard_unsaved_custom()
+                        elif act == "switch":
+                            _, needs_restart, reply = self._switch_profile(pname)
+                        elif act == "list":
+                            reply = self._list_profiles_text()
+                if result.get("keep_camera_on") or _wants_keep_camera(user_text):
+                    self.keep_camera_on = True
+                    if not self.camera_active:
+                        self._start_camera()
                 if self.camera_active:
                     px_1000 = int(result.get("point_x_1000", -1))
                     py_1000 = int(result.get("point_y_1000", -1))
                     self._ui(lambda x=px_1000, y=py_1000: self._set_camera_point_marker(x, y))
+                    if result.get("highlight_clear"):
+                        self._cam_highlights.clear()
+                    hl_add = result.get("highlight_add")
+                    if isinstance(hl_add, dict):
+                        self._add_camera_highlight(hl_add)
                 if result.get("camera_off"):
                     self._stop_camera()
                 elif result.get("camera_on"):
@@ -1778,6 +2426,7 @@ class GoldenOverlayApp(tk.Tk):
             expect_reply,
             end_conversation=end_conversation,
             user_text=user_text,
+            restart_after=needs_restart,
         )
 
     def _speak_reply(
@@ -1788,6 +2437,7 @@ class GoldenOverlayApp(tk.Tk):
         expect_reply: bool,
         end_conversation: bool = False,
         user_text: str = "",
+        restart_after: bool = False,
     ) -> None:
         words = reply.split()
         first_chunk = words[0] if words else reply
@@ -1813,7 +2463,11 @@ class GoldenOverlayApp(tk.Tk):
             self.speaker.speak(reply, on_level=_set_lvl, on_progress=_on_progress)
             if words:
                 self._ui(lambda r=reply: self._update_toast_body(r))
-            self._ui(lambda: self._schedule_toast_fade(2500))
+            fade_ms = int(self.settings.get("post_speech_fade_ms", 2500))
+            self._ui(lambda ms=fade_ms: self._schedule_toast_fade(ms))
+            if restart_after:
+                self._ui(self._restart_self)
+                return
             if self._interrupt_active or self._cancel_event.is_set():
                 return
 
@@ -1842,13 +2496,50 @@ class GoldenOverlayApp(tk.Tk):
             self.state_mode = "idle"
 
 
+def _restore_backup_files() -> None:
+    settings_path, _, user_code_dir, backup_dir, _ = _data_paths()
+    if backup_dir is None or user_code_dir is None:
+        return
+    for fname in ("app.py", "brain.py", "actions.py"):
+        bak = backup_dir / fname
+        if bak.exists():
+            user_code_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bak, user_code_dir / fname)
+    bak_s = backup_dir / "settings.json"
+    if bak_s.exists() and settings_path is not None:
+        shutil.copy2(bak_s, settings_path)
+
+
 def main() -> None:
     enable_dpi_awareness()
+    _, _, user_code_dir, _, pending_flag = _data_paths()
+    custom_entry = (user_code_dir / "app.py") if user_code_dir is not None else None
+    if custom_entry is not None and custom_entry.exists() and APP_DIR.resolve() != user_code_dir.resolve():
+        env = dict(os.environ)
+        env["GLASS_DEFAULT_DIR"] = str(APP_DIR)
+        subprocess.Popen([sys.executable, str(custom_entry)], cwd=str(user_code_dir), env=env)
+        sys.exit(0)
+
     mutex = _ensure_single_instance()
     if mutex is None:
         sys.exit(0)
-    app = GoldenOverlayApp()
-    app.mainloop()
+    try:
+        app = GoldenOverlayApp()
+        app.mainloop()
+    except Exception as exc:
+        _log_event(f"startup_crash: {exc!r}")
+        if pending_flag is not None and pending_flag.exists():
+            try:
+                pending_flag.unlink()
+            except OSError:
+                pass
+            _restore_backup_files()
+            _, _, uc_dir, _, _ = _data_paths()
+            target_dir = uc_dir if (uc_dir is not None and (uc_dir / "app.py").exists()) else DEFAULT_APP_DIR
+            env = dict(os.environ)
+            env["GLASS_DEFAULT_DIR"] = str(DEFAULT_APP_DIR)
+            subprocess.Popen([sys.executable, str(target_dir / "app.py")], cwd=str(target_dir), env=env)
+        raise
 
 
 if __name__ == "__main__":

@@ -35,20 +35,25 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
   the top-left, and a soft golden border glow lights up while active
   (pulsing in sync with the AI's voice).
 - Adaptive floating subtitles: Replies appear as clean floating text
-  near the top-left (no background box, auto-contrasting light/dark
-  color), revealing word-by-word with the voice and fading out ~2.5s
-  after speaking finishes.
-- Natural conversation flow: After the AI asks a question or expects a
-  reply, it keeps listening automatically for your next turn without
-  needing F8 again. Say "stop", "thanks", "bye", "turn back into a dot",
-  or "you can go now", stay silent, or press F8 / Esc to end and unwrap.
-- Camera vision (OFF by default): Say "look at me" or "camera on" to open
-  a small golden-framed webcam preview with a pulsing "CAM WATCHING"
-  privacy badge. Show homework/papers, ask "what am I doing?" / "what do
-  you see?", or point at something and ask "what am I pointing at?" (a
-  golden marker shows where it thinks you're pointing). Say "camera off"
-  anytime — or end the conversation — and the camera auto-disables when
-  returning to the idle orb.
+  near the top-left (no box, auto-contrasting light/dark color),
+  speaking sentence-by-sentence via streamed TTS with word-by-word text
+  sync, and fading out smoothly together with the unwrap animation.
+- Auto-pause media: Playing YouTube/media automatically pauses when F8
+  opens and resumes when returning to the idle orb.
+- Natural conversation flow: Keeps listening automatically on follow-ups
+  without pressing F8 again. Say "stop", "thanks", "bye", "turn back
+  into a dot", or "you can go now", or press F8 / Esc to end.
+- Camera eye & highlighting (OFF by default): Say "look at me" or
+  "camera on" to morph the orb into a golden-halo camera eye (circle by
+  default; supports rectangle full-FOV, triangle, square). Show homework,
+  ask "what do you see?", point and ask "what am I pointing at?", or
+  say "highlight this in red" / "clear highlight". Auto-disables when
+  returning to the orb unless you say "leave the camera on".
+- Voice self-editing & profiles: Ask to customize the UI (e.g. "make
+  the camera circle bigger", "make the camera rectangle", "disable glow",
+  "move text lower"). On first edit, it asks where to save your folder.
+  Say "save as <name>", "discard", "switch to <name>", "what profiles do
+  I have", or "reset to default". (Only ui.py & settings are editable.)
 - System tray menu: Right-click the tray icon to switch Mic mode
   (F8 / Wake / Auto), Vision mode (Auto / On / Off), or Exit.
   * Mic: F8 (default) — press F8 to start/stop.
@@ -62,6 +67,8 @@ your own signed-in Antigravity CLI (agy.exe) using your own account quota.
 4. INSTANT COMMANDS (0 TOKENS, INSTANT)
 ---------------------------------------
 - Apps, games & folders: "open Minecraft", "open Discord", "open Downloads"
+- Time, date & media: "what time is it", "what's the date", "pause video",
+  "resume video", "see my screen", "vision on/off/auto"
 - Movement & mining: "walk", "sprint", "walk back", "jump", "sneak",
   "keep mining", "stop"
 - Camera & inventory: "turn left", "turn right", "turn around", "look up",

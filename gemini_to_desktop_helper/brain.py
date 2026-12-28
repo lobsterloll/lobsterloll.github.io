@@ -15,7 +15,7 @@ import mss
 import psutil
 from PIL import Image
 
-MODEL_NAME = "gemini-4-hydrogen-medium"
+MODEL_NAME = "gemini-4-hydrogen-low"
 MAX_SESSION_TURNS = 26
 
 SCREEN_KEYWORDS = (
@@ -25,8 +25,26 @@ SCREEN_KEYWORDS = (
     "showing",
     "what is this",
     "what's this",
+    "whats this",
+    "what's on",
+    "whats on",
+    "what is open",
+    "what's open",
     "read this",
     "on my monitor",
+    "desktop",
+    "window",
+    "page",
+    "browser",
+    "youtube",
+    "video",
+    "app",
+    "game",
+    "text",
+    "read",
+    "check",
+    "help",
+    "fix",
     "click",
     "double click",
     "right click",
@@ -187,6 +205,10 @@ RESPONSE_SCHEMA = {
             "type": "boolean",
             "description": "True ONLY if the user is asking to turn off, stop using, or close the camera/webcam or stop looking. False for status questions like 'is my camera on?'.",
         },
+        "keep_camera_on": {
+            "type": "boolean",
+            "description": "True ONLY if the user explicitly asks to keep or leave the camera on while dismissing the assistant or returning to the orb.",
+        },
         "end_conversation": {
             "type": "boolean",
             "description": "True if the user is ending the conversation or dismissing you (e.g. 'turn back into a dot', 'im done with you for now', 'thats all thanks', 'you can go now', 'bye').",
@@ -199,6 +221,39 @@ RESPONSE_SCHEMA = {
             "type": "integer",
             "description": "When the user is pointing in the camera image, vertical 0..1000 coordinate of the pointed-at target on the camera image; -1 otherwise.",
         },
+        "settings_patch": {
+            "type": "string",
+            "description": "Optional JSON object string of live UI settings to update immediately (e.g. '{\"camera_shape\": \"triangle\", \"glow_enabled\": false}'). Allowed keys: camera_shape (circle|triangle|square|rectangle), camera_size, camera_offset_x, camera_offset_y, glow_enabled, glow_reach_ratio, glow_color_rgb, orb_size, orb_color_rgb, toast_x, toast_y, toast_font, toast_size, toast_color_rgb, anim_speed, post_speech_fade_ms. Empty string if not changing settings.",
+        },
+        "code_edits": {
+            "type": "array",
+            "description": "Optional exact search-and-replace edits to ui.py ONLY when a requested visual change cannot be done via settings_patch. Never edit core files. Empty array otherwise.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "enum": ["ui.py"]},
+                    "target": {"type": "string"},
+                    "replacement": {"type": "string"},
+                },
+                "required": ["file", "target", "replacement"],
+            },
+        },
+        "reset_to_default": {
+            "type": "boolean",
+            "description": "True ONLY if the user asks to reset customizations, settings, or UI back to default.",
+        },
+        "highlight_add": {
+            "type": "string",
+            "description": "Optional JSON object string to highlight a pointed-at or named object in the camera preview: '{\"label\": \"apple\", \"box_1000\": [x0, y0, x1, y1], \"color_rgb\": [255, 65, 65]}'. Empty string if not adding a highlight.",
+        },
+        "highlight_clear": {
+            "type": "string",
+            "description": "Set to 'all' if the user asks to clear or remove camera highlights; empty string otherwise.",
+        },
+        "profile_action": {
+            "type": "string",
+            "description": "Optional JSON object string for customization profiles: '{\"action\":\"save\",\"name\":\"blue one\"}' (name empty if not given), '{\"action\":\"discard\"}', '{\"action\":\"switch\",\"name\":\"blue one\"}', or '{\"action\":\"list\"}'. Empty string if none.",
+        },
     },
     "required": [
         "reply",
@@ -208,14 +263,21 @@ RESPONSE_SCHEMA = {
         "expect_reply",
         "camera_on",
         "camera_off",
+        "keep_camera_on",
         "end_conversation",
         "point_x_1000",
         "point_y_1000",
+        "settings_patch",
+        "code_edits",
+        "reset_to_default",
+        "highlight_add",
+        "highlight_clear",
+        "profile_action",
     ],
 }
 
 SYSTEM_PROMPT = """You are a friendly, fast desktop voice assistant on Windows.
-Keep 'reply' short, natural, and conversational for Text-to-Speech (plain text, NO markdown symbols like ** or `).
+Keep 'reply' short, natural, and conversational for Text-to-Speech (plain text, NO markdown symbols like ** or `). Always lead with a short, direct first sentence (under 10 words) so voice playback starts immediately.
 You do NOT execute shell commands yourself — instead, populate the 'actions' array so the desktop controller executes them:
 - To launch apps, games, folders, or websites: use {"type": "open", "target": "<name or url>"}.
 - To type text for the user: use {"type": "type", "text": "<text>", "press_enter": true/false}.
@@ -243,8 +305,30 @@ GOAL MEMORY & MULTI-STAGE TASKS (CRITICAL):
 
 CAMERA & CONVERSATION INTENTS:
 - Set "camera_on": true ONLY when the user asks to turn on/open/use the camera, look at them/something, or asks a camera-view question while Camera status is OFF (e.g. "what am I doing?", "what am I looking at?", "what do you see?", "what am I pointing at?"). Set "camera_off": true ONLY when they ask to stop using/close/turn off the camera or stop looking. For status questions like "is my camera on?", answer using the camera status in the prompt and keep both false.
-- POINTING IN CAMERA: When a live webcam image is attached and the user asks "what is this", "what am I pointing at", "help me with this", or points with a finger/hand, trace the line from their pointing finger/hand to the specific object, paper item, or thing at the end of that line and answer ONLY about THAT pointed-at thing (not the whole scene). Set "point_x_1000" and "point_y_1000" (0..1000 on the webcam image) to that pointed-at target; if unsure, say what you think it is, set "expect_reply": true, and ask them to confirm. Otherwise set both to -1.
-- Set "end_conversation": true (and "expect_reply": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "I'm done with you for now", "that's all thanks", "you can go now", "bye")."""
+- POINTING & HIGHLIGHTING IN CAMERA: When a live webcam image is attached and the user asks "what is this", "what am I pointing at", "help me with this", or points with a finger/hand, trace the line from their pointing finger/hand to the specific object, paper item, or thing at the end of that line and answer ONLY about THAT pointed-at thing (not the whole scene). Set "point_x_1000" and "point_y_1000" (0..1000 on the webcam image) to that pointed-at target; if unsure, say what you think it is, set "expect_reply": true, and ask them to confirm. Otherwise set both to -1.
+- HIGHLIGHT OBJECT: If the user asks to highlight an object in a colour (e.g. "highlight this in red", "highlight this blue", "make this glow green"), set "highlight_add" to a JSON string '{"label":"<name>","box_1000":[x0,y0,x1,y1],"color_rgb":[R,G,B]}' around that object in the webcam image. If they say "clear highlight" or "remove the highlight", set "highlight_clear": "all".
+- Set "end_conversation": true (and "expect_reply": false) when the user wants to end the chat or dismiss you (e.g. "turn back into a dot", "I'm done with you for now", "that's all thanks", "you can go now", "bye").
+- Set "keep_camera_on": true (with "end_conversation": true, "expect_reply": false) ONLY when they explicitly ask to keep/leave the camera on while dismissing you (e.g. "leave the camera on", "you can turn off and leave the camera there", "keep the camera there and go back to orb").
+
+SELF-EDITING (MODIFYING YOUR OWN UI & CODE):
+- You ONLY have access to edit "ui.py" (NEVER "siri_agy.py", "app.py", "brain.py", or "actions.py").
+- When the user asks you to change your own appearance or UI behavior (e.g. "make the camera circle bigger", "make the camera rectangle and show the full field of view", "change the orb color", "move the text lower", "make the glow thicker"):
+  1) Prefer "settings_patch" (JSON string) whenever possible — it applies instantly without restarting:
+     * camera_shape ("circle" | "triangle" | "square" | "rectangle", default "circle"; "rectangle" shows full uncropped camera field of view)
+     * camera_size (int 100..360, default 180), camera_offset_x (default 22), camera_offset_y (default 92)
+     * glow_enabled (bool, default true), glow_reach_ratio (float 0.03..0.18, default 0.065), glow_color_rgb ([R,G,B])
+     * orb_size (int 8..60, default 22), orb_color_rgb ([R,G,B])
+     * toast_x (70), toast_y (110), toast_font ("Segoe UI"), toast_size (11), toast_color_rgb ([] for auto-contrast or [R,G,B])
+     * anim_speed (float 0.4..2.5, default 1.0), post_speech_fade_ms (int 500..8000, default 2500)
+  2) Use "code_edits" ONLY for "ui.py" when a visual change cannot be done via settings_patch (NEVER edit app.py, brain.py, or actions.py).
+  3) Always follow Junha's taste rules: golden holy-light style, NO boxes or cards behind text, NO extra clutter text on screen, smooth animations.
+  4) If the user asks to reset customizations or go back to default UI/settings, set "reset_to_default": true (otherwise false).
+  5) CUSTOMIZATION PROFILES:
+     - Save ("save this", "keep it", "save as blue one"): set "profile_action": '{"action":"save","name":"<name or empty>"}'. If no name was given, ask what to name it and set "expect_reply": true.
+     - Discard ("discard", "throw it away", "undo", "never mind" about a customization): set "profile_action": '{"action":"discard"}'.
+     - Switch ("switch to my blue one", "load the big camera one", "go back to default"): set "profile_action": '{"action":"switch","name":"<profile name or default>"}'.
+     - List ("what profiles do I have", "list profiles"): set "profile_action": '{"action":"list"}'.
+  6) Confirm concisely in 'reply' what you changed."""
 
 
 def find_agy_executable() -> str:
@@ -552,7 +636,48 @@ class AntigravityBrain:
             else:
                 cam_note = "\nCamera status: ON"
 
-        media_note = f"{screen_note}{cam_note}"
+        settings_note = ""
+        user_dir_str = os.environ.get("GLASS_USER_DIR", "")
+        if not user_dir_str:
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\GlassAssistant") as k:
+                    user_dir_str, _ = winreg.QueryValueEx(k, "DataDir")
+            except OSError:
+                user_dir_str = ""
+        if user_dir_str:
+            udir = Path(user_dir_str)
+            settings_file = udir / "settings.json"
+            if settings_file.exists():
+                try:
+                    settings_note = f"\nCurrent UI settings: {settings_file.read_text(encoding='utf-8').strip()}"
+                except OSError:
+                    pass
+            prof_dir = udir / "profiles"
+            if prof_dir.exists():
+                names = [p.stem.replace("_", " ") for p in sorted(prof_dir.glob("*.json"))]
+                if names:
+                    settings_note += f"\nSaved customization profiles: {', '.join(names)}"
+        ui_note = ""
+        ui_words = ("ui", "orb", "glow", "shape", "circle", "triangle", "square", "rectangle", "fov", "field of view", "font", "toast", "text", "color", "colour", "thicker", "thinner", "bigger", "smaller")
+        if any(w in user_text.lower() for w in ui_words):
+            src_ui = None
+            if user_dir_str:
+                cand = Path(user_dir_str) / "code" / "ui.py"
+                if cand.exists():
+                    src_ui = cand
+            if src_ui is None:
+                cand_def = Path(__file__).resolve().parent / "ui.py"
+                if cand_def.exists():
+                    src_ui = cand_def
+            if src_ui is not None:
+                try:
+                    dst_ui = self.runtime_dir / "ui.py"
+                    dst_ui.write_text(src_ui.read_text(encoding="utf-8"), encoding="utf-8")
+                    ui_note = "\nEditable UI source file: @ui.py (only edit ui.py via code_edits, never siri_agy.py)"
+                except OSError:
+                    pass
+        media_note = f"{screen_note}{cam_note}{settings_note}{ui_note}"
 
         now_str = datetime.now().strftime("%I:%M %p")
         effective_goal = user_text
@@ -626,6 +751,39 @@ class AntigravityBrain:
         except (TypeError, ValueError):
             px_1000, py_1000 = -1, -1
 
+        raw_patch = str(payload.get("settings_patch") or "").strip()
+        settings_patch: dict = {}
+        if raw_patch.startswith("{"):
+            try:
+                parsed_patch = json.loads(raw_patch)
+                if isinstance(parsed_patch, dict):
+                    settings_patch = parsed_patch
+            except json.JSONDecodeError:
+                pass
+        code_edits = payload.get("code_edits")
+        if not isinstance(code_edits, list):
+            code_edits = []
+
+        raw_hl = str(payload.get("highlight_add") or "").strip()
+        highlight_add: dict | None = None
+        if raw_hl.startswith("{"):
+            try:
+                parsed_hl = json.loads(raw_hl)
+                if isinstance(parsed_hl, dict) and isinstance(parsed_hl.get("box_1000"), list):
+                    highlight_add = parsed_hl
+            except json.JSONDecodeError:
+                pass
+
+        raw_pa = str(payload.get("profile_action") or "").strip()
+        profile_action: dict | None = None
+        if raw_pa.startswith("{"):
+            try:
+                parsed_pa = json.loads(raw_pa)
+                if isinstance(parsed_pa, dict) and parsed_pa.get("action"):
+                    profile_action = parsed_pa
+            except json.JSONDecodeError:
+                pass
+
         return {
             "reply": reply,
             "actions": actions,
@@ -635,8 +793,15 @@ class AntigravityBrain:
             "expect_reply": expect_reply,
             "camera_on": bool(payload.get("camera_on", False)),
             "camera_off": bool(payload.get("camera_off", False)),
+            "keep_camera_on": bool(payload.get("keep_camera_on", False)),
             "end_conversation": bool(payload.get("end_conversation", False)),
             "point_x_1000": px_1000,
             "point_y_1000": py_1000,
+            "settings_patch": settings_patch,
+            "code_edits": code_edits,
+            "reset_to_default": bool(payload.get("reset_to_default", False)),
+            "highlight_add": highlight_add,
+            "highlight_clear": str(payload.get("highlight_clear") or "").strip().lower(),
+            "profile_action": profile_action,
             "used_screen": attach_screen,
         }

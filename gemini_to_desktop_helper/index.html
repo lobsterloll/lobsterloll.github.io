@@ -81,7 +81,7 @@
       <div class="hero-grid">
         <div class="hero-copy">
           <h1 id="page-title">Glass<br><em>Assistant.</em></h1>
-          <p class="hero-intro">A borderless voice &amp; screen assistant for Windows with a golden holy-light edge glow, breathing corner orb, adaptive word-by-word subtitles, privacy-first camera vision (papers, scene &amp; pointing), and natural multi-turn conversation flow. Open apps, games, and folders, steer 3D game cameras, and click or craft across multiple steps — all using your own Google Antigravity account.</p>
+          <p class="hero-intro">A borderless voice, screen &amp; camera assistant for Windows with a golden holy-light edge glow, streamed sentence-by-sentence voice, circular/full-FOV rectangle camera eye with object highlighting, and voice self-editing with saved profiles. Runs on your own Google Antigravity account (<span class="guide-code">gemini-4-hydrogen-low</span>).</p>
           <div class="guide-actions">
             <a class="primary-link" href="GlassAssistant-Windows.zip" download="GlassAssistant-Windows.zip">Download Glass Assistant (ZIP) <span aria-hidden="true">↓</span></a>
             <a class="text-link" href="#setup">Read setup guide <span aria-hidden="true">↓</span></a>
@@ -132,30 +132,29 @@
 
       <div class="guide-steps">
         <article class="guide-card">
-          <span class="note-index">GOLDEN UI &amp; VOICE</span>
-          <h3>Overlay, Subtitles &amp; Flow</h3>
+          <span class="note-index">GOLDEN UI &amp; STREAMED VOICE</span>
+          <h3>Overlay, Subtitles &amp; Media</h3>
           <ul>
-            <li><strong>Press <span class="guide-code">F8</span>:</strong> The corner orb fades out, two golden light streams wrap the screen edges to top-left, and the holy-light border glow pulses with the AI's voice.</li>
-            <li><strong>Adaptive subtitles:</strong> Replies float near the top-left (no box, auto-contrasting light/dark text), revealing word-by-word with speech and fading out ~2.5s after speaking finishes.</li>
-            <li><strong>Multi-turn flow:</strong> When the AI asks a question or expects a reply, it keeps listening automatically without pressing F8 again. Say <em>"stop"</em>, <em>"thanks"</em>, or <em>"bye"</em>, or press <span class="guide-code">F8</span> / <span class="guide-code">Esc</span> to unwrap.</li>
+            <li><strong>Press <span class="guide-code">F8</span>:</strong> Auto-pauses playing YouTube/media, fades the corner orb into the golden wrap, and pulses with streamed sentence-pipelined TTS.</li>
+            <li><strong>Synced floating text:</strong> Replies appear word-by-word near the top-left (no box, auto-contrasting) and fade out in lockstep with the unwrap when ending.</li>
+            <li><strong>Self-editing &amp; profiles:</strong> Say <em>"make the camera rectangle"</em>, <em>"disable glow"</em>, or <em>"save as blue one"</em> / <em>"discard"</em> / <em>"switch to ..."</em> (asks where to save; <span class="guide-code">ui.py</span> only, instant hot-reload).</li>
           </ul>
         </article>
         <article class="guide-card">
-          <span class="note-index">TRAY MENU</span>
-          <h3>Mic &amp; Vision Modes</h3>
+          <span class="note-index">CAMERA EYE &amp; SCREEN VISION</span>
+          <h3>Vision Modes &amp; Highlights</h3>
           <ul>
-            <li><strong>Mic (<span class="guide-code">F8</span> / <span class="guide-code">Wake</span> / <span class="guide-code">Auto</span>):</strong> Right-click the tray icon to switch between F8 push-to-talk, wake word (<em>"Hey Siri"</em> / <em>"Jarvis"</em>), or hands-free Auto listening.</li>
-            <li><strong>Vision: Auto</strong> — Snaps your screen only when you say visual words like <em>"click"</em>, <em>"look"</em>, or <em>"create"</em>.</li>
-            <li><strong>Vision: On / Off</strong> — Sees your screen on every message, or text-only for fastest speed.</li>
-            <li><strong>Camera Vision (OFF by default):</strong> Say <em>"look at me"</em> or <em>"camera on"</em> for a golden-framed preview + <em>CAM WATCHING</em> badge to show homework/papers, ask <em>"what do you see?"</em>, or point and ask <em>"what am I pointing at?"</em>. Auto-disables whenever returning to the idle orb.</li>
+            <li><strong>Camera Eye (OFF by default):</strong> Say <em>"look at me"</em> or <em>"camera on"</em> to morph the orb into a golden-halo circle (or rectangle/triangle/square). Ask about homework, point at objects, or say <em>"highlight this in red"</em> / <em>"clear highlight"</em>.</li>
+            <li><strong>Privacy &amp; camera-stay:</strong> Auto-offs when returning to orb unless you say <em>"leave the camera on"</em>.</li>
+            <li><strong>Screen Vision:</strong> Say <em>"see my screen"</em> / <em>"vision on/off/auto"</em> or right-click the tray icon.</li>
           </ul>
         </article>
         <article class="guide-card">
-          <span class="note-index">0-TOKEN SHORTCUTS</span>
+          <span class="note-index">0-TOKEN FAST-LANE</span>
           <h3>Instant Commands &amp; Keybinds</h3>
           <ul>
-            <li><strong>Open anything:</strong> <em>"open Minecraft"</em>, <em>"open Discord"</em>, <em>"open Downloads"</em></li>
-            <li><strong>3D games:</strong> <em>"walk"</em>, <em>"sprint"</em>, <em>"keep mining"</em>, <em>"turn left/right"</em>, <em>"look up/down"</em>, <em>"jump"</em></li>
+            <li><strong>Apps, time &amp; media:</strong> <em>"open Minecraft/Discord/Downloads"</em>, <em>"what time is it"</em>, <em>"what's the date"</em>, <em>"pause/resume video"</em>, <em>"turn back into a dot"</em>.</li>
+            <li><strong>3D games:</strong> <em>"walk"</em>, <em>"sprint"</em>, <em>"keep mining"</em>, <em>"turn left/right"</em>, <em>"look up/down"</em>, <em>"jump"</em>.</li>
             <li><strong>Minecraft keybinds:</strong> Sprint <span class="guide-code">T</span>; hotbar <span class="guide-code">1-4</span>, <span class="guide-code">F</span>, <span class="guide-code">C</span>, <span class="guide-code">Mouse4</span>, <span class="guide-code">Mouse5</span>, <span class="guide-code">R</span>.</li>
           </ul>
         </article>
