@@ -16,6 +16,19 @@ pub enum FastOutcome {
         text: String,
         actions: Vec<BrainAction>,
     },
+    ShowNews,
+    CloseNews,
+    MorningBriefing,
+    EodRecap,
+    ListReminders,
+    ListNotes,
+    CheckMail,
+    CalendarToday,
+    CalendarTomorrow,
+    EnableWakeWord,
+    DisableWakeWord,
+    LearnVoice,
+    ForgetVoice,
     StopImmediate,
 }
 
@@ -274,6 +287,122 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
             end_conversation: true,
             expect_reply: false,
         });
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "show me today's news"
+            | "show me todays news"
+            | "show today's news"
+            | "show todays news"
+            | "show news"
+            | "today's news"
+            | "todays news"
+            | "what's the news"
+            | "whats the news"
+            | "what is the news"
+    ) {
+        return Some(FastOutcome::ShowNews);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "close news" | "hide news" | "dismiss news" | "close the news" | "close widgets"
+    ) {
+        return Some(FastOutcome::CloseNews);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "morning briefing" | "give me my morning briefing" | "daily briefing" | "brief me"
+    ) {
+        return Some(FastOutcome::MorningBriefing);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "end of day recap" | "evening recap" | "daily recap" | "recap my day"
+    ) {
+        return Some(FastOutcome::EodRecap);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "list reminders"
+            | "what are my reminders"
+            | "show my reminders"
+            | "check my reminders"
+    ) {
+        return Some(FastOutcome::ListReminders);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "list notes" | "what are my notes" | "show my notes" | "read my notes"
+    ) {
+        return Some(FastOutcome::ListNotes);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "any new email"
+            | "any new emails"
+            | "check my mail"
+            | "check my email"
+            | "check mail"
+            | "check email"
+            | "check my emails"
+    ) {
+        return Some(FastOutcome::CheckMail);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "what's on my calendar"
+            | "whats on my calendar"
+            | "what's on my calendar today"
+            | "whats on my calendar today"
+            | "my calendar today"
+            | "check my calendar"
+    ) {
+        return Some(FastOutcome::CalendarToday);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "what's on my calendar tomorrow"
+            | "whats on my calendar tomorrow"
+            | "my calendar tomorrow"
+    ) {
+        return Some(FastOutcome::CalendarTomorrow);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "turn on wake word" | "enable wake word" | "wake word on" | "hands free on"
+    ) {
+        return Some(FastOutcome::EnableWakeWord);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "turn off wake word" | "disable wake word" | "wake word off" | "mute mic"
+    ) {
+        return Some(FastOutcome::DisableWakeWord);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "learn my voice" | "enroll my voice" | "re enroll my voice" | "reenroll my voice"
+    ) {
+        return Some(FastOutcome::LearnVoice);
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "forget my voice" | "delete my voice" | "disable voice id"
+    ) {
+        return Some(FastOutcome::ForgetVoice);
     }
 
     if let Some((reply_text, action)) = match_game_fast_lane(&cleaned) {

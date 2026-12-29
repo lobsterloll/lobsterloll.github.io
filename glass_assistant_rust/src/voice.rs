@@ -203,7 +203,7 @@ fn resolve_user_stt_key() -> Option<String> {
     None
 }
 
-fn transcribe_windows_offline(samples: &[i16]) -> Option<String> {
+pub fn transcribe_windows_offline(samples: &[i16]) -> Option<String> {
     let wav_path = std::env::temp_dir().join("glass_assistant_rust_stt.wav");
     let data_bytes = (samples.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
@@ -229,6 +229,60 @@ fn transcribe_windows_offline(samples: &[i16]) -> Option<String> {
         r#"
 Add-Type -AssemblyName System.Speech
 $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$eng.SetInputToWaveFile('{escaped}')
+$res = $eng.Recognize()
+$eng.Dispose()
+if ($res -ne $null -and $res.Text) {{ Write-Output $res.Text }}
+"#
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let _ = fs::remove_file(&wav_path);
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+pub fn transcribe_wake_offline(samples: &[i16], wake_word: &str) -> Option<String> {
+    let wav_path = std::env::temp_dir().join("glass_assistant_rust_wake.wav");
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(&wav_path, &wav).ok()?;
+
+    let escaped = wav_path.to_string_lossy().replace('\'', "''");
+    let ww = wake_word.trim().replace('\'', "''");
+    let ps = format!(
+        r#"
+Add-Type -AssemblyName System.Speech
+$eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$choices = New-Object System.Speech.Recognition.Choices @('{ww}', 'hey {ww}', 'ok {ww}', 'okay {ww}')
+$gb = New-Object System.Speech.Recognition.GrammarBuilder $choices
+$g1 = New-Object System.Speech.Recognition.Grammar $gb
+$g1.Priority = 127
+$eng.LoadGrammar($g1)
 $eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
 $eng.SetInputToWaveFile('{escaped}')
 $res = $eng.Recognize()

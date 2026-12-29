@@ -32,6 +32,7 @@ fn ui_config() {
         text_dark_g: 20,
         text_dark_b: 18,
         word_ms: 170,
+        pixel_ui: false,
     }
 }
 

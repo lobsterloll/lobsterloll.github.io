@@ -34,6 +34,7 @@ pub struct UiConfig {
     pub text_light_rgb: [u8; 3],
     pub text_dark_rgb: [u8; 3],
     pub word_ms: u64,
+    pub pixel_ui: bool,
 }
 
 impl Default for UiConfig {
@@ -60,6 +61,7 @@ impl Default for UiConfig {
             text_light_rgb: [255, 248, 235],
             text_dark_rgb: [22, 20, 18],
             word_ms: 170,
+            pixel_ui: false,
         }
     }
 }
@@ -573,6 +575,10 @@ fn parse_config_from_map(map: &Map) -> UiConfig {
         get_i("text_dark_b", cfg.text_dark_rgb[2] as i32).clamp(0, 255) as u8,
     ];
     cfg.word_ms = get_i("word_ms", cfg.word_ms as i32).clamp(50, 600) as u64;
+    cfg.pixel_ui = map
+        .get("pixel_ui")
+        .and_then(|v| v.as_bool().ok())
+        .unwrap_or(cfg.pixel_ui);
     cfg
 }
 

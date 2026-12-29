@@ -212,6 +212,26 @@ const RESPONSE_SCHEMA_JSON: &str = r#"{
     },
     "reset_to_default": { "type": "boolean" },
     "profile_action": { "type": "string" },
+    "news_action": {
+      "type": "string",
+      "description": "Use 'show' when user asks for today's news / headlines / news widgets, 'close' when user asks to close/hide/dismiss news widgets, or '' otherwise."
+    },
+    "secretary_action": {
+      "type": "string",
+      "description": "Optional JSON string for secretary tasks: {\"op\":\"add_reminder\",\"text\":\"...\",\"due\":\"...\"}, {\"op\":\"list_reminders\"}, {\"op\":\"complete_reminder\",\"text\":\"...\"}, {\"op\":\"add_note\",\"text\":\"...\"}, {\"op\":\"list_notes\"}, {\"op\":\"morning_briefing\"}, {\"op\":\"eod_recap\"}."
+    },
+    "mail_action": {
+      "type": "string",
+      "description": "Use 'check' when user asks about unread/new emails, 'draft' when user asks to draft/write/reply to an email, or '' otherwise."
+    },
+    "mail_draft": {
+      "type": "string",
+      "description": "When mail_action is 'draft', JSON string {\"to\":\"...\",\"subject\":\"...\",\"body\":\"...\"}."
+    },
+    "calendar_action": {
+      "type": "string",
+      "description": "Use 'today' or 'tomorrow' when user asks what is on their calendar, or '' otherwise."
+    },
     "stay_awake": {
       "type": "boolean",
       "description": "True when the user likely needs more help (task partly done, error happened, mid-workflow like drawing/editing/coding/homework, or natural follow-up). False when the user wants to be left undisturbed (e.g. play the movie, resume video, play music, start game, bye/thanks) or is clearly done."
@@ -300,7 +320,23 @@ Customization Profiles & Save Location:
   - Discard unsaved changes: '{"action":"discard"}' (e.g. "discard", "throw it away", "undo", "never mind").
   - Switch/load profile: '{"action":"switch","name":"blue one"}' (or "default" for "go back to default").
   - List profiles: '{"action":"list"}' (e.g. "what profiles do I have").
-  - Move save folder: '{"action":"move_save_dir"}' (e.g. "move my customizations", "change save location")."#;
+  - Move save folder: '{"action":"move_save_dir"}' (e.g. "move my customizations", "change save location").
+
+Secretary & News Widgets:
+- "news_action": set to "show" when the user asks to see today's news / headlines / news widgets (e.g. "show me today's news", "what's in the news"); set to "close" when they ask to close/hide/dismiss the news widgets; otherwise "".
+- "secretary_action": optional JSON string when the user wants secretary help:
+  - Set reminder: '{"op":"add_reminder","text":"<what>","due":"<when or today>"}'
+  - List reminders: '{"op":"list_reminders"}'
+  - Complete reminder: '{"op":"complete_reminder","text":"<what>"}'
+  - Take note: '{"op":"add_note","text":"<note>"}'
+  - List notes: '{"op":"list_notes"}'
+  - Morning briefing: '{"op":"morning_briefing"}'
+  - End-of-day recap: '{"op":"eod_recap"}'
+  - For drafting text/emails/messages, write the clean draft in "reply" (and set "stay_awake": true so they can refine it).
+  - Gmail & Calendar:
+    - Set "mail_action": "check" when the user asks about new/unread emails.
+    - Set "mail_action": "draft" and "mail_draft": '{"to":"...","subject":"...","body":"..."}' when drafting an email or reply. NEVER send an email automatically; always show the draft and ask for explicit confirmation first.
+    - Set "calendar_action": "today" or "tomorrow" when the user asks what is on their calendar."#;
 
 fn default_neg_one() -> i32 {
     -1
@@ -422,6 +458,16 @@ pub struct BrainReply {
     #[serde(default)]
     pub profile_action: String,
     #[serde(default)]
+    pub news_action: String,
+    #[serde(default)]
+    pub secretary_action: String,
+    #[serde(default)]
+    pub mail_action: String,
+    #[serde(default)]
+    pub mail_draft: String,
+    #[serde(default)]
+    pub calendar_action: String,
+    #[serde(default)]
     pub stay_awake: bool,
     #[serde(default)]
     pub stay_awake_reason: String,
@@ -455,6 +501,11 @@ impl Default for BrainReply {
             code_edits: Vec::new(),
             reset_to_default: false,
             profile_action: String::new(),
+            news_action: String::new(),
+            secretary_action: String::new(),
+            mail_action: String::new(),
+            mail_draft: String::new(),
+            calendar_action: String::new(),
             stay_awake: false,
             stay_awake_reason: String::new(),
             used_screen: false,
