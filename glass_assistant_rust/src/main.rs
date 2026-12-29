@@ -985,6 +985,341 @@ impl TextRasterizer {
     }
 }
 
+struct Particle {
+    home_x: f32,
+    home_y: f32,
+    inward_nx: f32,
+    inward_ny: f32,
+    prog: f32,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    alpha: f32,
+    base_alpha: f32,
+    radius: f32,
+    halo_r: f32,
+    core_mix: f32,
+    phase: f32,
+    freq: f32,
+    drift_amp: f32,
+    active: bool,
+}
+
+struct ParticleFrame {
+    particles: Vec<Particle>,
+    disp_cache: Vec<[f32; 2]>,
+    prev_activity: f32,
+}
+
+impl ParticleFrame {
+    fn hash01(mut n: u32) -> f32 {
+        n ^= n << 13;
+        n ^= n >> 17;
+        n ^= n << 5;
+        (n & 0x00FF_FFFF) as f32 / 16_777_215.0
+    }
+
+    fn push_dot(
+        particles: &mut Vec<Particle>,
+        hx: f32,
+        hy: f32,
+        nx: f32,
+        ny: f32,
+        row: i32,
+        rows: i32,
+        wf: f32,
+        hf: f32,
+        denom: f32,
+    ) {
+        let t = (row as f32 / (rows - 1).max(1) as f32).clamp(0.0, 1.0);
+        let inv_t = 1.0 - t;
+        let prog = ((wf - hx) + (hf - hy)).clamp(0.0, denom) / denom;
+        let seed = ((hx as u32).wrapping_mul(73856093)) ^ ((hy as u32).wrapping_mul(19349663));
+        let h1 = Self::hash01(seed ^ 0x9E37_79B9);
+        let h2 = Self::hash01(seed.wrapping_add(17));
+
+        // Continuous smoothstep + exponential gradient across the entire band (no row step jumps)
+        let s = inv_t * inv_t * (3.0 - 2.0 * inv_t);
+        let exp_fall = inv_t.powf(2.2);
+        let radius = 0.65 + 0.80 * s;
+        let halo_r = 2.6 + 4.9 * inv_t.powf(1.8);
+        let base_alpha = (0.035 + 0.965 * exp_fall) * (0.92 + 0.08 * h1);
+        let core_mix = inv_t.powf(1.65);
+        let phase = h2 * std::f32::consts::TAU;
+        particles.push(Particle {
+            home_x: hx,
+            home_y: hy,
+            inward_nx: nx,
+            inward_ny: ny,
+            prog,
+            x: hx,
+            y: hy,
+            vx: 0.0,
+            vy: 0.0,
+            alpha: 0.0,
+            base_alpha,
+            radius,
+            halo_r,
+            core_mix,
+            phase,
+            freq: 1.3 + h1 * 1.4,
+            drift_amp: if row == 0 { 0.75 } else { 1.15 },
+            active: false,
+        });
+    }
+
+    fn new(w: i32, h: i32, cfg: &UiConfig) -> Self {
+        let wf = (w - 1).max(1) as f32;
+        let hf = (h - 1).max(1) as f32;
+        let denom = (wf + hf).max(1.0);
+        let margin = 3.0f32;
+        let step = 5.0f32;
+        let band = ((wf.min(hf)) * cfg.glow_reach_ratio * 1.30).clamp(56.0, 88.0);
+        let rows = ((band / step).round() as i32).clamp(11, 18);
+        let mut particles = Vec::with_capacity(14000);
+
+        let x_span = (wf - 2.0 * margin).max(step);
+        let nx_cols = (x_span / step).round().max(2.0) as i32;
+        let dx = x_span / nx_cols as f32;
+
+        let y_span = (hf - 2.0 * margin).max(step);
+        let ny_rows_full = (y_span / step).round().max(2.0) as i32;
+        let dy = y_span / ny_rows_full as f32;
+
+        // One unified grid around all 4 edges & corners so corners are seamlessly connected
+        for r in 0..=ny_rows_full {
+            let hy = margin + r as f32 * dy;
+            let dist_y = r.min(ny_rows_full - r);
+            for c in 0..=nx_cols {
+                let dist_x = c.min(nx_cols - c);
+                let layer = dist_x.min(dist_y);
+                if layer >= rows {
+                    continue;
+                }
+                let hx = margin + c as f32 * dx;
+                let nx = if c < rows {
+                    1.0
+                } else if c > nx_cols - rows {
+                    -1.0
+                } else {
+                    0.0
+                };
+                let ny = if r < rows {
+                    1.0
+                } else if r > ny_rows_full - rows {
+                    -1.0
+                } else {
+                    0.0
+                };
+                Self::push_dot(&mut particles, hx, hy, nx, ny, layer, rows, wf, hf, denom);
+            }
+        }
+
+        let disp_cache = vec![[0.0f32; 2]; particles.len()];
+        Self {
+            particles,
+            disp_cache,
+            prev_activity: 1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_activity = 1.0;
+        for d in &mut self.disp_cache {
+            *d = [0.0, 0.0];
+        }
+        for p in &mut self.particles {
+            p.active = false;
+            p.alpha = 0.0;
+            p.x = p.home_x;
+            p.y = p.home_y;
+            p.vx = 0.0;
+            p.vy = 0.0;
+        }
+    }
+
+    fn step(
+        &mut self,
+        dt: f32,
+        time_s: f32,
+        head: f32,
+        wrapping_in: bool,
+        unwrapping: bool,
+        activity: f32,
+    ) {
+        // Underdamped jelly spring: overshoots & wobbles before settling
+        let stiffness = 145.0f32;
+        let damping = 6.2f32;
+        let couple_k = 46.0f32;
+
+        let pulse_kick = (activity - self.prev_activity).max(0.0);
+        self.prev_activity = activity;
+
+        let len = self.particles.len();
+        for (i, p) in self.particles.iter().enumerate() {
+            self.disp_cache[i] = if p.active {
+                [p.x - p.home_x, p.y - p.home_y]
+            } else {
+                [0.0, 0.0]
+            };
+        }
+
+        for (i, p) in self.particles.iter_mut().enumerate() {
+            let should_live = if unwrapping {
+                p.prog <= head
+            } else if wrapping_in {
+                p.prog <= head
+            } else {
+                true
+            };
+
+            if should_live && !p.active {
+                p.active = true;
+                let scatter = (p.phase.sin()) * 16.0;
+                p.x = p.home_x + p.inward_nx * (11.0 + scatter.abs()) - p.inward_ny * scatter * 0.6;
+                p.y = p.home_y + p.inward_ny * (11.0 + scatter.abs()) + p.inward_nx * scatter * 0.6;
+                p.vx = p.inward_nx * 46.0 + p.phase.cos() * 26.0;
+                p.vy = p.inward_ny * 46.0 + p.phase.sin() * 26.0;
+            }
+
+            if should_live {
+                p.alpha = (p.alpha + dt * 6.5).min(1.0);
+                let wave = (p.prog * 18.0 - time_s * 3.0).sin() * 0.65;
+                let amp = p.drift_amp * activity;
+                let drift_x = (time_s * p.freq + p.phase).sin() * amp + p.inward_nx * wave * activity;
+                let drift_y = (time_s * p.freq * 1.19 + p.phase * 1.3).cos() * amp + p.inward_ny * wave * activity;
+                let tx = p.home_x + drift_x;
+                let ty = p.home_y + drift_y;
+
+                // Neighbour jelly coupling across adjacent dots
+                let prev_d = if i > 0 { self.disp_cache[i - 1] } else { [0.0, 0.0] };
+                let next_d = if i + 1 < len { self.disp_cache[i + 1] } else { [0.0, 0.0] };
+                let my_dx = self.disp_cache[i][0];
+                let my_dy = self.disp_cache[i][1];
+                let couple_x = couple_k * ((prev_d[0] + next_d[0]) * 0.5 - my_dx);
+                let couple_y = couple_k * ((prev_d[1] + next_d[1]) * 0.5 - my_dy);
+
+                if pulse_kick > 0.06 {
+                    let kick = pulse_kick * 55.0 * (0.6 + 0.4 * (p.prog * 12.0 - time_s * 4.0).sin().abs());
+                    p.vx += p.inward_nx * kick;
+                    p.vy += p.inward_ny * kick;
+                }
+
+                let ax = stiffness * (tx - p.x) - damping * p.vx + couple_x;
+                let ay = stiffness * (ty - p.y) - damping * p.vy + couple_y;
+                p.vx += ax * dt;
+                p.vy += ay * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+            } else if p.active {
+                p.alpha = (p.alpha - dt * 7.5).max(0.0);
+                p.vx += (p.inward_nx * 35.0) * dt;
+                p.vy += (p.inward_ny * 35.0) * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                if p.alpha <= 0.005 {
+                    p.active = false;
+                }
+            }
+        }
+    }
+
+    fn render(&self, dst: &mut [u8], w: i32, h: i32, cfg: &UiConfig, intensity: f32, time_s: f32) {
+        if !cfg.glow_enabled {
+            return;
+        }
+        let [gr, gg, gb] = cfg.glow_rgb;
+        // Saturated golden halo color so it reads clearly on both dark and white backgrounds
+        let halo_r_col = gr.clamp(0.0, 255.0);
+        let halo_g_col = (gg * 0.92).clamp(0.0, 255.0);
+        let halo_b_col = (gb * 0.52).clamp(0.0, 255.0);
+        let inten = intensity.clamp(0.0, 1.0);
+
+        for p in &self.particles {
+            if !p.active || p.alpha <= 0.005 {
+                continue;
+            }
+            let wave_sin = (p.prog * 14.0 - time_s * 3.2).sin();
+            let travel_wave = 0.82 + 0.18 * wave_sin;
+            let shimmer = 0.90 + 0.10 * (time_s * p.freq * 1.4 + p.phase).sin();
+            let a = (p.base_alpha * p.alpha * inten * travel_wave * shimmer).clamp(0.0, 1.0);
+            if a <= 0.005 {
+                continue;
+            }
+            let wave_mix = (p.core_mix + 0.10 * (0.5 + 0.5 * wave_sin) * p.core_mix).clamp(0.0, 1.0);
+            let core_r_col = (gr + (255.0 - gr) * wave_mix).clamp(0.0, 255.0);
+            let core_g_col = (gg + (246.0 - gg) * wave_mix).clamp(0.0, 255.0);
+            let core_b_col = (gb + (200.0 - gb) * wave_mix).clamp(0.0, 255.0);
+
+            let speed = p.vx.hypot(p.vy);
+            let use_squash = speed > 6.0;
+            let (ux, uy, inv_stretch, inv_squash, max_r) = if use_squash {
+                let stretch = 1.0 + (speed * 0.005).clamp(0.0, 0.55);
+                (
+                    p.vx / speed,
+                    p.vy / speed,
+                    1.0 / stretch,
+                    stretch.sqrt(),
+                    p.halo_r * stretch,
+                )
+            } else {
+                (1.0, 0.0, 1.0, 1.0, p.halo_r)
+            };
+
+            let halo_sq = p.halo_r * p.halo_r;
+            let inv_halo_r = 1.0 / p.halo_r.max(0.5);
+            let pad = (max_r + 0.5).ceil() as i32;
+            let x0 = (p.x.floor() as i32 - pad).max(0);
+            let x1 = (p.x.ceil() as i32 + pad).min(w - 1);
+            let y0 = (p.y.floor() as i32 - pad).max(0);
+            let y1 = (p.y.ceil() as i32 + pad).min(h - 1);
+
+            for py in y0..=y1 {
+                let dy = (py as f32 + 0.5) - p.y;
+                let dy2 = dy * dy;
+                for px in x0..=x1 {
+                    let dx = (px as f32 + 0.5) - p.x;
+                    let d2 = if use_squash {
+                        let along = (dx * ux + dy * uy) * inv_stretch;
+                        let perp = (-dx * uy + dy * ux) * inv_squash;
+                        along * along + perp * perp
+                    } else {
+                        dx * dx + dy2
+                    };
+                    if d2 >= halo_sq {
+                        continue;
+                    }
+                    let dist = d2.sqrt();
+                    let core_a = (0.5 - (dist - p.radius) / 0.75).clamp(0.0, 1.0);
+                    let halo_t = (1.0 - dist * inv_halo_r).clamp(0.0, 1.0);
+                    let halo_s = halo_t * halo_t * (3.0 - 2.0 * halo_t);
+                    let halo_a = halo_s * halo_t * 0.50;
+                    let total_pa = (core_a.max(halo_a) * a).clamp(0.0, 1.0);
+                    if total_pa <= 0.003 {
+                        continue;
+                    }
+
+                    // Additive light summation in premultiplied BGRA (clamped to new_a for ULW_ALPHA)
+                    let c_w = core_a * a;
+                    let h_w = halo_a * a * (1.0 - core_a);
+                    let add_r = core_r_col * c_w + halo_r_col * h_w;
+                    let add_g = core_g_col * c_w + halo_g_col * h_w;
+                    let add_b = core_b_col * c_w + halo_b_col * h_w;
+
+                    let idx = ((py * w + px) as usize) * 4;
+                    let cur_a = dst[idx + 3] as f32;
+                    let new_a = (cur_a + total_pa * 255.0 * (1.0 - (cur_a / 255.0) * 0.35)).min(255.0);
+                    dst[idx] = (dst[idx] as f32 + add_b).min(new_a) as u8;
+                    dst[idx + 1] = (dst[idx + 1] as f32 + add_g).min(new_a) as u8;
+                    dst[idx + 2] = (dst[idx + 2] as f32 + add_r).min(new_a) as u8;
+                    dst[idx + 3] = new_a as u8;
+                }
+            }
+        }
+    }
+}
+
 struct OverlayState {
     hwnd: HWND,
     win_x: i32,
@@ -1030,6 +1365,8 @@ struct OverlayState {
     ui_prog: UiProgram,
     prev_ui_prog: Option<UiProgram>,
     start_time: Instant,
+    last_tick: Instant,
+    particles: ParticleFrame,
     cached_draw_cmds: Vec<DrawCmd>,
     tray: TrayIcon,
     shared: Arc<Mutex<SharedState>>,
@@ -1280,6 +1617,8 @@ impl OverlayState {
                 ui_prog,
                 prev_ui_prog: None,
                 start_time: Instant::now(),
+                last_tick: Instant::now(),
+                particles: ParticleFrame::new(w, h, &cfg),
                 cached_draw_cmds: Vec::new(),
                 tray: TrayIcon::register(hwnd),
                 shared,
@@ -1365,6 +1704,7 @@ impl OverlayState {
             self.partial_half = partial_half;
             self.full_buf = full_buf;
             self.dot_buf = build_dot_buffer(self.w, self.h, &self.cfg);
+            self.particles = ParticleFrame::new(self.w, self.h, &self.cfg);
             self.partial_buf = vec![0u8; full_len];
             self.comp_buf = vec![0u8; full_len];
         }
@@ -1394,6 +1734,7 @@ impl OverlayState {
         self.partial_half = partial_half;
         self.full_buf = full_buf;
         self.dot_buf = build_dot_buffer(self.w, self.h, &self.cfg);
+        self.particles = ParticleFrame::new(self.w, self.h, &self.cfg);
         self.buf_kind = BufKind::None;
         self.current_alpha = -1;
         if font_changed {
@@ -1666,14 +2007,11 @@ impl OverlayState {
         }
     }
 
-    fn composite_glow_and_text(&mut self, glow_src: &[u8], glow_alpha: f32, text_alpha: f32) {
-        let n = glow_src.len();
-        for i in (0..n).step_by(4) {
-            self.comp_buf[i] = ((glow_src[i] as f32) * glow_alpha) as u8;
-            self.comp_buf[i + 1] = ((glow_src[i + 1] as f32) * glow_alpha) as u8;
-            self.comp_buf[i + 2] = ((glow_src[i + 2] as f32) * glow_alpha) as u8;
-            self.comp_buf[i + 3] = ((glow_src[i + 3] as f32) * glow_alpha) as u8;
-        }
+    fn composite_glow_and_text(&mut self, _glow_src: &[u8], glow_alpha: f32, text_alpha: f32) {
+        self.comp_buf.fill(0);
+        let time_s = self.start_time.elapsed().as_secs_f32();
+        self.particles
+            .render(&mut self.comp_buf, self.w, self.h, &self.cfg, glow_alpha, time_s);
 
         let ox = self.cfg.toast_x;
         let oy = self.cfg.toast_y;
@@ -1707,25 +2045,9 @@ impl OverlayState {
         self.push_layered(1.0);
     }
 
-    fn set_wrap_progress(&mut self, eased_t: f32, intensity: f32, text_alpha: f32) {
-        let feather = 0.12f32;
-        let head = eased_t * (1.0 + feather);
-        for i in 0..self.half_alpha_f.len() {
-            let mask = ((head - self.half_prog[i]) / feather).clamp(0.0, 1.0);
-            self.partial_half[i * 4 + 3] = (self.half_alpha_f[i] * mask) as u8;
-        }
-        upscale_premul_bgra(
-            &self.partial_half,
-            self.sw,
-            self.sh,
-            self.w,
-            self.h,
-            &mut self.partial_buf,
-        );
+    fn set_wrap_progress(&mut self, _eased_t: f32, intensity: f32, text_alpha: f32) {
         self.buf_kind = BufKind::Partial;
-        let pbuf = std::mem::take(&mut self.partial_buf);
-        self.composite_glow_and_text(&pbuf, intensity, text_alpha);
-        self.partial_buf = pbuf;
+        self.composite_glow_and_text(&[], intensity, text_alpha);
     }
 
     fn refresh_text_colors(&mut self) {
@@ -1912,6 +2234,9 @@ impl OverlayState {
     }
 
     fn tick(&mut self) {
+        let dt = self.last_tick.elapsed().as_secs_f32().clamp(0.005, 0.05);
+        self.last_tick = Instant::now();
+        let dt_30 = dt * 30.0;
         if self.last_workarea_check.elapsed() >= Duration::from_secs(2) {
             self.last_workarea_check = Instant::now();
             self.sync_work_area();
@@ -2013,12 +2338,12 @@ impl OverlayState {
             self.display_level += (target_lvl - self.display_level) * 0.18;
         }
 
-        self.phase += 0.09;
+        self.phase += 0.09 * dt_30;
         let cam_active = self.shared.lock().unwrap().camera.is_active();
         if cam_active {
-            self.cam_anim_t = (self.cam_anim_t + 0.055).min(1.0);
+            self.cam_anim_t = (self.cam_anim_t + 0.055 * dt_30).min(1.0);
         } else {
-            self.cam_anim_t = (self.cam_anim_t - 0.055).max(0.0);
+            self.cam_anim_t = (self.cam_anim_t - 0.055 * dt_30).max(0.0);
         }
         let is_active = mode != SessionMode::Idle;
         if is_active && !self.was_active {
@@ -2070,44 +2395,46 @@ impl OverlayState {
             1.0
         };
 
+        let time_s = self.start_time.elapsed().as_secs_f32();
         match self.anim_mode {
             AnimMode::DotFadeOut => {
-                self.anim_t = (self.anim_t - 0.14).max(0.0);
+                self.anim_t = (self.anim_t - 0.14 * dt_30).max(0.0);
                 self.set_dot_intensity(self.anim_t * 0.9);
                 if self.anim_t <= 0.01 {
                     self.set_dot_intensity(0.0);
+                    self.particles.reset();
                     self.anim_mode = AnimMode::WrapIn;
                     self.anim_t = 0.0;
                 }
             }
             AnimMode::WrapIn => {
-                self.anim_t = (self.anim_t + self.cfg.wrap_speed).min(1.0);
+                self.anim_t = (self.anim_t + self.cfg.wrap_speed * dt_30).min(1.0);
                 let eased = ease_in_out(self.anim_t);
-                self.set_wrap_progress(eased, 0.88, 0.0);
+                self.particles.step(dt, time_s, eased * 1.06, true, false, 1.2);
+                self.set_wrap_progress(eased, 0.92, 0.0);
                 if self.anim_t >= 1.0 {
                     self.anim_mode = AnimMode::Active;
                     self.refresh_text_colors();
-                    let fbuf = std::mem::take(&mut self.full_buf);
-                    self.composite_glow_and_text(&fbuf, 0.72, post_fade_alpha);
-                    self.full_buf = fbuf;
+                    self.composite_glow_and_text(&[], 0.78, post_fade_alpha);
                 }
             }
             AnimMode::Active => {
-                let intensity = match mode {
-                    SessionMode::Speaking => (0.22 + 0.78 * self.display_level).min(1.0),
-                    SessionMode::Listening => (0.72 + 0.28 * self.display_level).min(1.0),
-                    _ => 0.45 + 0.35 * (0.5 + 0.5 * self.phase.sin()),
+                let (intensity, activity) = match mode {
+                    SessionMode::Speaking => ((0.35 + 0.65 * self.display_level).min(1.0), 1.4 + 1.6 * self.display_level),
+                    SessionMode::Listening => ((0.76 + 0.24 * self.display_level).min(1.0), 1.25 + 0.6 * self.display_level),
+                    _ => (0.55 + 0.30 * (0.5 + 0.5 * self.phase.sin()), 1.0),
                 };
-                let fbuf = std::mem::take(&mut self.full_buf);
-                self.composite_glow_and_text(&fbuf, intensity, post_fade_alpha);
-                self.full_buf = fbuf;
+                self.particles.step(dt, time_s, 1.1, false, false, activity);
+                self.composite_glow_and_text(&[], intensity, post_fade_alpha);
             }
             AnimMode::UnwrapOut => {
-                self.anim_t = (self.anim_t - self.cfg.wrap_speed).max(0.0);
+                self.anim_t = (self.anim_t - self.cfg.wrap_speed * dt_30).max(0.0);
                 let eased = ease_in_out(self.anim_t);
                 if self.anim_t > 0.01 {
-                    self.set_wrap_progress(eased, 0.85, eased * post_fade_alpha);
+                    self.particles.step(dt, time_s, eased * 1.06, false, true, 1.0);
+                    self.set_wrap_progress(eased, 0.88, eased * post_fade_alpha);
                 } else {
+                    self.particles.reset();
                     self.title_mask.clear();
                     self.title_h = 0;
                     self.text_mask.clear();
@@ -2118,7 +2445,7 @@ impl OverlayState {
                 }
             }
             AnimMode::DotFadeIn => {
-                self.anim_t = (self.anim_t + 0.12).min(1.0);
+                self.anim_t = (self.anim_t + 0.12 * dt_30).min(1.0);
                 self.set_dot_intensity(self.anim_t * 0.75);
                 if self.anim_t >= 1.0 {
                     self.anim_mode = AnimMode::Idle;
@@ -2256,7 +2583,7 @@ fn main() {
 
         let state = Box::new(OverlayState::new(hwnd, wx, wy, w, h, shared));
         STATE_PTR = Box::into_raw(state);
-        SetTimer(hwnd, 1, 33, None);
+        SetTimer(hwnd, 1, 16, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
