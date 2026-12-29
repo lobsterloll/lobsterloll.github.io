@@ -609,8 +609,9 @@ pub fn fetch_unread_emails(base: Option<&Path>, limit: usize) -> Result<Vec<Emai
     }
 
     let py_code = r#"
-import os, sys, json, imaplib, email
+import os, sys, json, imaplib, email, re, html
 from email.header import decode_header
+from email.utils import parseaddr
 
 def dec(val):
     if not val: return ""
@@ -622,6 +623,19 @@ def dec(val):
         else:
             out.append(str(p))
     return " ".join("".join(out).split())
+
+def clean_snippet(raw_text):
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_text)
+    t = re.sub(r"(?is)<[^>]+>", " ", t)
+    t = html.unescape(t)
+    lines = []
+    for ln in t.splitlines():
+        s = ln.strip()
+        if not s: continue
+        if s.startswith("--") and len(s) > 10 and " " not in s: continue
+        if re.match(r"(?i)^(content-type|content-transfer-encoding|content-disposition|mime-version):", s): continue
+        lines.append(s)
+    return " ".join(" ".join(lines).split())[:110]
 
 user = os.environ.get("GLASS_GMAIL_USER", "")
 pwd = os.environ.get("GLASS_GMAIL_PASS", "")
@@ -637,20 +651,43 @@ if not ids:
 ids = ids[-limit:][::-1]
 res = []
 for mid in ids:
-    typ, msg_data = M.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)] BODY.PEEK[TEXT]<0.400>)")
-    raw = b"".join(part[1] for part in msg_data if isinstance(part, tuple) and len(part) > 1)
-    msg = email.message_from_bytes(raw)
-    sender = dec(msg.get("From", "Unknown"))
-    subj = dec(msg.get("Subject", "(No subject)"))
-    body = ""
+    typ, msg_data = M.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT CONTENT-TYPE)] BODY.PEEK[TEXT]<0.4096>)")
+    hdr_bytes = b""
+    text_bytes = b""
+    for part in msg_data:
+        if isinstance(part, tuple) and len(part) > 1:
+            tag = part[0].upper() if isinstance(part[0], (bytes, bytearray)) else b""
+            if b"HEADER" in tag:
+                hdr_bytes += part[1]
+            elif b"TEXT" in tag:
+                text_bytes += part[1]
+    hdr_msg = email.message_from_bytes(hdr_bytes)
+    from_raw = dec(hdr_msg.get("From", ""))
+    disp_name, addr = parseaddr(from_raw)
+    sender = (disp_name or addr or from_raw or "Unknown").strip()
+    subj = (dec(hdr_msg.get("Subject", "")) or "(No subject)").strip()
+
+    full_raw = hdr_bytes.rstrip(b"\r\n") + b"\r\n\r\n" + text_bytes
+    msg = email.message_from_bytes(full_raw)
+    plain_body = ""
+    html_body = ""
     if msg.is_multipart():
         for part in msg.walk():
-            if part.get_content_type() == "text/plain":
-                body = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
-                break
+            ctype = part.get_content_type()
+            cs = part.get_content_charset() or "utf-8"
+            if ctype == "text/plain" and not plain_body:
+                plain_body = (part.get_payload(decode=True) or b"").decode(cs, errors="replace")
+            elif ctype == "text/html" and not html_body:
+                html_body = (part.get_payload(decode=True) or b"").decode(cs, errors="replace")
     else:
-        body = (msg.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
-    gist = " ".join(body.split())[:110]
+        cs = msg.get_content_charset() or "utf-8"
+        raw_p = (msg.get_payload(decode=True) or b"").decode(cs, errors="replace")
+        if msg.get_content_type() == "text/html":
+            html_body = raw_p
+        else:
+            plain_body = raw_p
+
+    gist = clean_snippet(plain_body or html_body or text_bytes.decode("utf-8", errors="replace"))
     low = (sender + " " + subj + " " + gist).lower()
     imp = any(k in low for k in ["security", "alert", "verify", "verification", "urgent", "password", "bank", "invoice", "sign-in"])
     res.append({"sender": sender[:60], "subject": subj[:80], "gist": gist, "important": imp})

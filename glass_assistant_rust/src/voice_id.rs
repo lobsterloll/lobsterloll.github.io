@@ -15,6 +15,14 @@ pub struct VoiceProfileConfig {
     pub embedding: Vec<f32>,
     #[serde(default = "default_threshold")]
     pub similarity_threshold: f32,
+    #[serde(default)]
+    pub hide_from_screenshots: bool,
+    #[serde(default = "default_weather_intensity")]
+    pub weather_intensity: f32,
+}
+
+fn default_weather_intensity() -> f32 {
+    1.0
 }
 
 fn default_wake_word() -> String {
@@ -29,10 +37,12 @@ impl Default for VoiceProfileConfig {
     fn default() -> Self {
         Self {
             wake_word: default_wake_word(),
-            wake_word_enabled: true,
+            wake_word_enabled: false,
             voice_id_enabled: false,
             embedding: Vec::new(),
             similarity_threshold: default_threshold(),
+            hide_from_screenshots: false,
+            weather_intensity: 1.0,
         }
     }
 }

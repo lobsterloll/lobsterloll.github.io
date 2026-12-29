@@ -2,8 +2,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2NewWindowRequestedEventArgs,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, CreateCoreWebView2EnvironmentWithOptions,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2NewWindowRequestedEventArgs,
 };
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -15,9 +16,10 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::Foundation::{HWND, LPARAM as SysLPARAM, LRESULT as SysLRESULT, WPARAM as SysWPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, GWL_EXSTYLE, RegisterClassW,
+    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 struct WebViewInner {
@@ -40,7 +42,33 @@ unsafe extern "system" fn wv_wnd_proc(
     wparam: SysWPARAM,
     lparam: SysLPARAM,
 ) -> SysLRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+    const WM_PARENTNOTIFY_MSG: u32 = 0x0210;
+    const WM_LBUTTONDOWN_MSG: usize = 0x0201;
+    const MA_ACTIVATE_VAL: SysLRESULT = 1;
+    match msg {
+        WM_MOUSEACTIVATE_MSG => {
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if (ex & (WS_EX_NOACTIVATE as i32)) != 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as i32));
+                }
+                SetForegroundWindow(hwnd);
+            }
+            MA_ACTIVATE_VAL
+        }
+        WM_PARENTNOTIFY_MSG if (wparam & 0xFFFF) == WM_LBUTTONDOWN_MSG => {
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if (ex & (WS_EX_NOACTIVATE as i32)) != 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as i32));
+                }
+                SetForegroundWindow(hwnd);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -64,7 +92,7 @@ impl EmbeddedWebView {
 
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 cls.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
@@ -244,6 +272,22 @@ impl EmbeddedWebView {
             st.pending_url = None;
         } else {
             st.pending_url = Some(url.to_string());
+        }
+    }
+
+    pub fn focus_webview(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            if (ex & (WS_EX_NOACTIVATE as i32)) != 0 {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as i32));
+            }
+            SetForegroundWindow(self.hwnd);
+            if let Some(ref ctrl) = self.inner.borrow().controller {
+                let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
         }
     }
 

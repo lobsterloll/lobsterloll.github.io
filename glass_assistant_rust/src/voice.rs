@@ -278,12 +278,15 @@ pub fn transcribe_wake_offline(samples: &[i16], wake_word: &str) -> Option<Strin
         r#"
 Add-Type -AssemblyName System.Speech
 $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine
-$choices = New-Object System.Speech.Recognition.Choices @('{ww}', 'hey {ww}', 'ok {ww}', 'okay {ww}')
+$choices = New-Object System.Speech.Recognition.Choices @('{ww}', 'hey {ww}', 'hi {ww}', 'ok {ww}', 'okay {ww}', 'hello {ww}')
 $gb = New-Object System.Speech.Recognition.GrammarBuilder $choices
 $g1 = New-Object System.Speech.Recognition.Grammar $gb
 $g1.Priority = 127
+$g1.Weight = 1.0
+$dict = New-Object System.Speech.Recognition.DictationGrammar
+$dict.Weight = 0.15
 $eng.LoadGrammar($g1)
-$eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$eng.LoadGrammar($dict)
 $eng.SetInputToWaveFile('{escaped}')
 $res = $eng.Recognize()
 $eng.Dispose()

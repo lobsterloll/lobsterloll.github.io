@@ -18,6 +18,7 @@ pub enum FastOutcome {
     },
     ShowNews,
     CloseNews,
+    CloseWidget(String),
     MorningBriefing,
     EodRecap,
     ListReminders,
@@ -29,6 +30,16 @@ pub enum FastOutcome {
     DisableWakeWord,
     LearnVoice,
     ForgetVoice,
+    SpawnWidget(String),
+    MoveWidget {
+        target: String,
+        position: String,
+    },
+    WeatherEffects(bool),
+    WeatherPreview(String),
+    WeatherIntensity(f32),
+    ScreenshotVisibility(bool),
+    ClearMath,
     StopImmediate,
 }
 
@@ -289,6 +300,35 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
         });
     }
 
+    // Close intent ALWAYS wins over create/show intent
+    if cleaned.starts_with("close ")
+        || cleaned.starts_with("hide ")
+        || cleaned.starts_with("dismiss ")
+        || cleaned.starts_with("remove ")
+    {
+        if cleaned.contains("all widget") || cleaned == "close widgets" || cleaned == "hide widgets" {
+            return Some(FastOutcome::CloseWidget("all".to_string()));
+        }
+        if cleaned.contains("news") {
+            return Some(FastOutcome::CloseNews);
+        }
+        if cleaned.contains("email") || cleaned.contains("mail") {
+            return Some(FastOutcome::CloseWidget("email".to_string()));
+        }
+        if cleaned.contains("calculator") {
+            return Some(FastOutcome::CloseWidget("calculator".to_string()));
+        }
+        if cleaned.contains("timer") {
+            return Some(FastOutcome::CloseWidget("timer".to_string()));
+        }
+        if cleaned.contains("converter") {
+            return Some(FastOutcome::CloseWidget("converter".to_string()));
+        }
+        if cleaned.contains("widget") {
+            return Some(FastOutcome::CloseWidget("last".to_string()));
+        }
+    }
+
     if matches!(
         cleaned.as_str(),
         "show me today's news"
@@ -303,13 +343,6 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
             | "what is the news"
     ) {
         return Some(FastOutcome::ShowNews);
-    }
-
-    if matches!(
-        cleaned.as_str(),
-        "close news" | "hide news" | "dismiss news" | "close the news" | "close widgets"
-    ) {
-        return Some(FastOutcome::CloseNews);
     }
 
     if matches!(
@@ -403,6 +436,202 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
         "forget my voice" | "delete my voice" | "disable voice id"
     ) {
         return Some(FastOutcome::ForgetVoice);
+    }
+
+    // Move / arrange widgets
+    if matches!(
+        cleaned.as_str(),
+        "arrange widgets" | "arrange the widgets" | "tidy widgets" | "organize widgets"
+    ) {
+        return Some(FastOutcome::MoveWidget {
+            target: "all".to_string(),
+            position: "arrange".to_string(),
+        });
+    }
+    if (cleaned.starts_with("move ") || cleaned.starts_with("put "))
+        && (cleaned.contains("news")
+            || cleaned.contains("email")
+            || cleaned.contains("mail")
+            || cleaned.contains("calculator")
+            || cleaned.contains("timer")
+            || cleaned.contains("converter")
+            || cleaned.contains("widget"))
+    {
+        let subject = cleaned
+            .split(" under ")
+            .next()
+            .and_then(|s| s.split(" below ").next())
+            .and_then(|s| s.split(" above ").next())
+            .and_then(|s| s.split(" beside ").next())
+            .and_then(|s| s.split(" to ").next())
+            .unwrap_or(&cleaned);
+        let target = if subject.contains("news") {
+            "news"
+        } else if subject.contains("email") || subject.contains("mail") {
+            "email"
+        } else if subject.contains("calculator") {
+            "calculator"
+        } else if subject.contains("timer") {
+            "timer"
+        } else if subject.contains("converter") {
+            "converter"
+        } else {
+            "last"
+        };
+        let position = if cleaned.contains("under news") || cleaned.contains("below news") {
+            "under:news"
+        } else if cleaned.contains("under email") || cleaned.contains("below email") {
+            "under:email"
+        } else if cleaned.contains("under calculator") || cleaned.contains("below calculator") {
+            "under:calculator"
+        } else if cleaned.contains("top right") || cleaned.contains("top-right") {
+            "top_right"
+        } else if cleaned.contains("top left") || cleaned.contains("top-left") {
+            "top_left"
+        } else if cleaned.contains("bottom right") || cleaned.contains("bottom-right") {
+            "bottom_right"
+        } else if cleaned.contains("bottom left") || cleaned.contains("bottom-left") {
+            "bottom_left"
+        } else if cleaned.contains("center") || cleaned.contains("middle") {
+            "center"
+        } else if cleaned.contains("left") {
+            "left"
+        } else if cleaned.contains("right") {
+            "right"
+        } else if cleaned.contains("top") {
+            "top"
+        } else if cleaned.contains("bottom") {
+            "bottom"
+        } else {
+            "arrange"
+        };
+        return Some(FastOutcome::MoveWidget {
+            target: target.to_string(),
+            position: position.to_string(),
+        });
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "make me a notes widget" | "make a notes widget" | "open notes widget" | "notes widget"
+    ) {
+        return Some(FastOutcome::SpawnWidget("notes".to_string()));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "make me a calculator" | "make a calculator" | "open calculator widget" | "calculator widget"
+    ) {
+        return Some(FastOutcome::SpawnWidget("calculator".to_string()));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "make me a timer" | "make a timer" | "timer widget"
+    ) {
+        return Some(FastOutcome::SpawnWidget("timer".to_string()));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "make me a converter" | "make a unit converter" | "unit converter widget"
+    ) {
+        return Some(FastOutcome::SpawnWidget("converter".to_string()));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "weather effects off" | "turn off weather effects" | "disable weather effects"
+    ) {
+        return Some(FastOutcome::WeatherEffects(false));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "weather effects on" | "turn on weather effects" | "enable weather effects"
+    ) {
+        return Some(FastOutcome::WeatherEffects(true));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "weather auto" | "real weather" | "auto weather" | "reset weather"
+    ) {
+        return Some(FastOutcome::WeatherPreview("auto".to_string()));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "show sunny" | "preview sunny" | "sunny weather" | "show sun"
+    ) {
+        return Some(FastOutcome::WeatherPreview("sunny".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show partly cloudy" | "preview partly cloudy"
+    ) {
+        return Some(FastOutcome::WeatherPreview("partly_cloudy".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show cloudy" | "preview cloudy" | "cloudy weather" | "show clouds"
+    ) {
+        return Some(FastOutcome::WeatherPreview("cloudy".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show rain" | "preview rain" | "rain weather"
+    ) {
+        return Some(FastOutcome::WeatherPreview("rain".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show snow" | "preview snow" | "snow weather"
+    ) {
+        return Some(FastOutcome::WeatherPreview("snow".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show fog" | "preview fog" | "fog weather"
+    ) {
+        return Some(FastOutcome::WeatherPreview("fog".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show night" | "show clear night" | "preview night" | "night weather"
+    ) {
+        return Some(FastOutcome::WeatherPreview("clear_night".to_string()));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "weather stronger" | "stronger weather" | "more weather" | "increase weather"
+    ) {
+        return Some(FastOutcome::WeatherIntensity(0.35));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "weather weaker" | "weaker weather" | "less weather" | "subtle weather"
+    ) {
+        return Some(FastOutcome::WeatherIntensity(-0.35));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "hide from screenshots" | "hide in screenshots" | "hide overlay from screenshots"
+    ) {
+        return Some(FastOutcome::ScreenshotVisibility(true));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "show in screenshots" | "visible in screenshots" | "show overlay in screenshots"
+    ) {
+        return Some(FastOutcome::ScreenshotVisibility(false));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "clear math" | "clear drawing" | "hide math"
+    ) {
+        return Some(FastOutcome::ClearMath);
     }
 
     if let Some((reply_text, action)) = match_game_fast_lane(&cleaned) {

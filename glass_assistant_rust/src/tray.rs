@@ -25,6 +25,7 @@ pub const ID_TRAY_MOVE_SAVE_DIR: usize = 1006;
 pub const ID_TRAY_RESET_DEFAULT: usize = 1007;
 pub const ID_TRAY_QUIT: usize = 1008;
 pub const ID_TRAY_WAKE: usize = 1009;
+pub const ID_TRAY_SCREENSHOT: usize = 1010;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -132,7 +133,13 @@ impl TrayIcon {
         self.registered
     }
 
-    pub fn show_menu(&self, screen_mode_label: &str, active_profile: &str, wake_on: bool) {
+    pub fn show_menu(
+        &self,
+        screen_mode_label: &str,
+        active_profile: &str,
+        wake_on: bool,
+        visible_in_screenshots: bool,
+    ) {
         unsafe {
             let hmenu = CreatePopupMenu();
             if hmenu.is_null() {
@@ -144,11 +151,17 @@ impl TrayIcon {
             } else {
                 "Wake Word: Off"
             };
+            let ss_lbl = if visible_in_screenshots {
+                "Screenshots: Visible (Hide)"
+            } else {
+                "Screenshots: Hidden (Show)"
+            };
             let prof_lbl = format!("Profile: {active_profile} (List)");
             for (id, label) in [
                 (ID_TRAY_TOGGLE, "Talk / Interrupt (F8)"),
                 (ID_TRAY_WAKE, wake_lbl),
                 (ID_TRAY_VISION, vision_lbl.as_str()),
+                (ID_TRAY_SCREENSHOT, ss_lbl),
                 (ID_TRAY_STOP, "Stop Current Task (Esc)"),
             ] {
                 let w = to_wide(label);

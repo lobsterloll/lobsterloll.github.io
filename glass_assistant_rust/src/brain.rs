@@ -232,6 +232,58 @@ const RESPONSE_SCHEMA_JSON: &str = r#"{
       "type": "string",
       "description": "Use 'today' or 'tomorrow' when user asks what is on their calendar, or '' otherwise."
     },
+    "widget_action": {
+      "type": "string",
+      "description": "Use 'calculator', 'timer', 'converter', 'custom:<Title>|<Line1>|<Line2>', 'close_all', 'close_last', 'close_calculator', 'close_timer', 'close_converter', 'close_news', 'close_email', or '' when user asks to create or close a widget. NEVER use 'custom:' when user asks to close a widget."
+    },
+    "widget_edit": {
+      "type": ["object", "null"],
+      "description": "When user asks to edit/modify an existing widget (e.g. 'make the calculator scientific', 'make the widget bigger', 'change widget title to X', 'add sqrt button', 'change content to Y', 'set timer to 10 minutes'), set fields here instead of creating a new widget.",
+      "properties": {
+        "target": { "type": "string", "description": "'calculator', 'timer', 'converter', 'last', or widget id." },
+        "title": { "type": "string" },
+        "width": { "type": "integer", "description": "180..720 or 0 to leave unchanged." },
+        "height": { "type": "integer", "description": "120..720 or 0 to leave unchanged." },
+        "scientific": { "type": "boolean", "description": "True to upgrade calculator to scientific mode (sin, cos, tan, sqrt, x^2, pi)." },
+        "add_buttons": { "type": "array", "items": { "type": "string" } },
+        "lines": { "type": "array", "items": { "type": "string" } },
+        "timer_secs": { "type": "integer" },
+        "side_note": { "type": "string" }
+      }
+    },
+    "widget_move": {
+      "type": ["object", "null"],
+      "description": "When user asks to move/reposition/arrange widgets (e.g. 'move news to top right', 'move calculator left', 'put email under news', 'arrange widgets'), set target ('news','email','calculator','timer','converter','last','all') and position ('top_right','top_left','bottom_right','bottom_left','center','left','right','top','bottom','under:news','beside:news','arrange').",
+      "properties": {
+        "target": { "type": "string" },
+        "position": { "type": "string" }
+      }
+    },
+    "side_note_text": {
+      "type": "string",
+      "description": "When user asks to add/edit a side note on a widget, put the note text here, else ''."
+    },
+    "weather_effects": {
+      "type": "string",
+      "description": "Use 'show' when user asks about the weather (to trigger the 5-second visual weather effect), 'on', 'off', 'auto', 'stronger', 'weaker', or preview 'sunny'|'clear_night'|'cloudy'|'partly_cloudy'|'rain'|'snow'|'fog', else ''."
+    },
+    "math_steps": {
+      "type": "array",
+      "description": "When explaining math (from paper/camera or spoken problem), ordered step-by-step equations/diagrams to draw on screen.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "expr": { "type": "string" },
+          "note": { "type": "string" },
+          "diagram": { "type": "string", "description": "'triangle', 'number_line', 'graph', or ''." }
+        },
+        "required": ["expr", "note"]
+      }
+    },
+    "clear_math": {
+      "type": "boolean",
+      "description": "True when user asks to clear math drawing from screen."
+    },
     "stay_awake": {
       "type": "boolean",
       "description": "True when the user likely needs more help (task partly done, error happened, mid-workflow like drawing/editing/coding/homework, or natural follow-up). False when the user wants to be left undisturbed (e.g. play the movie, resume video, play music, start game, bye/thanks) or is clearly done."
@@ -336,7 +388,14 @@ Secretary & News Widgets:
   - Gmail & Calendar:
     - Set "mail_action": "check" when the user asks about new/unread emails.
     - Set "mail_action": "draft" and "mail_draft": '{"to":"...","subject":"...","body":"..."}' when drafting an email or reply. NEVER send an email automatically; always show the draft and ask for explicit confirmation first.
-    - Set "calendar_action": "today" or "tomorrow" when the user asks what is on their calendar."#;
+    - Set "calendar_action": "today" or "tomorrow" when the user asks what is on their calendar.
+  - Wish Widgets, Side Notes, Weather & Math Drawing:
+    - Set "widget_action" to "calculator", "timer", "converter", "custom:<Title>|<Line1>|<Line2>" ONLY when creating a new widget; set "close_all", "close_last", "close_calculator", "close_timer", "close_converter", "close_news", or "close_email" when closing (close intent ALWAYS wins, never spawn on close).
+    - To EDIT an existing widget ("make the calculator scientific", "make the widget bigger", "change the title to ...", "add a sqrt button", "change the widget content to ...", "set the timer to 10 minutes", "update the side note"), fill "widget_edit" with the target and changed fields (do NOT say you cannot edit widgets; do NOT spawn a duplicate widget).
+    - To MOVE or ARRANGE widgets ("move news to top right", "move calculator left", "put email under news", "arrange widgets"), fill "widget_move" with target and position.
+    - Set "side_note_text" when user asks to add/edit a side note on a widget.
+    - Set "weather_effects" to "show" whenever the user asks about the weather; set "on", "off", "auto", "stronger", "weaker", or "sunny"|"cloudy"|"partly_cloudy"|"rain"|"snow"|"fog" when they toggle or preview weather effects.
+    - When explaining math ("explain this math", homework equation, geometry), fill "math_steps" with 2-5 concise steps (expr, note, optional diagram "triangle"|"number_line"|"graph") so Glass draws them step-by-step on screen while speaking!"#;
 
 fn default_neg_one() -> i32 {
     -1
@@ -423,6 +482,16 @@ pub struct CodeEdit {
     pub replacement: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct MathStep {
+    #[serde(default)]
+    pub expr: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub diagram: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct BrainReply {
     #[serde(default = "default_done_reply")]
@@ -468,6 +537,20 @@ pub struct BrainReply {
     #[serde(default)]
     pub calendar_action: String,
     #[serde(default)]
+    pub widget_action: String,
+    #[serde(default)]
+    pub widget_edit: Option<crate::widgets::WidgetEditSpec>,
+    #[serde(default)]
+    pub widget_move: Option<crate::widgets::WidgetMoveSpec>,
+    #[serde(default)]
+    pub side_note_text: String,
+    #[serde(default)]
+    pub weather_effects: String,
+    #[serde(default)]
+    pub math_steps: Vec<MathStep>,
+    #[serde(default)]
+    pub clear_math: bool,
+    #[serde(default)]
     pub stay_awake: bool,
     #[serde(default)]
     pub stay_awake_reason: String,
@@ -506,6 +589,13 @@ impl Default for BrainReply {
             mail_action: String::new(),
             mail_draft: String::new(),
             calendar_action: String::new(),
+            widget_action: String::new(),
+            widget_edit: None,
+            widget_move: None,
+            side_note_text: String::new(),
+            weather_effects: String::new(),
+            math_steps: Vec::new(),
+            clear_math: false,
             stay_awake: false,
             stay_awake_reason: String::new(),
             used_screen: false,

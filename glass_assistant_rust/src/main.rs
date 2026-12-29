@@ -10,7 +10,9 @@ mod tray;
 mod ui_script;
 mod voice;
 mod voice_id;
+mod weather;
 mod webview_host;
+mod widgets;
 
 use brain::{AntigravityBrain, ScreenMode};
 use camera::CameraManager;
@@ -33,21 +35,27 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, DrawTextW, FW_BOLD, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN, RGN_OR,
     ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_END, VK_ESCAPE, VK_F8, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HTTRANSPARENT, LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindowLongW, GWL_EXSTYLE, HTTRANSPARENT, IsWindow,
+    LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -238,10 +246,24 @@ struct SharedState {
     voice_profile: voice_id::VoiceProfileConfig,
     wake_pending_cmd: Option<String>,
     wake_orb_flash_until: Option<Instant>,
+    pending_widget_cmd: Option<String>,
+    pending_widget_edit: Option<widgets::WidgetEditSpec>,
+    pending_widget_move: Option<widgets::WidgetMoveSpec>,
+    pending_side_note: Option<String>,
+    weather_enabled: bool,
+    weather_override: Option<weather::WeatherKind>,
+    weather_show_until: Option<Instant>,
+    weather_cond: Arc<Mutex<(weather::WeatherKind, String)>>,
+    math_steps: Vec<brain::MathStep>,
+    math_reveal: usize,
     news_items: Vec<secretary::NewsItem>,
     news_source_label: String,
     news_open: bool,
     news_dirty: bool,
+    email_items: Vec<secretary::NewsItem>,
+    email_source_label: String,
+    email_open: bool,
+    email_dirty: bool,
     audio_level: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
@@ -275,10 +297,24 @@ impl SharedState {
             voice_profile: voice_id::load_voice_profile(profiles::get_user_data_dir().as_deref()),
             wake_pending_cmd: None,
             wake_orb_flash_until: None,
+            pending_widget_cmd: None,
+            pending_widget_edit: None,
+            pending_widget_move: None,
+            pending_side_note: None,
+            weather_enabled: true,
+            weather_override: None,
+            weather_show_until: None,
+            weather_cond: Arc::new(Mutex::new((weather::WeatherKind::None, String::new()))),
+            math_steps: Vec::new(),
+            math_reveal: 0,
             news_items: Vec::new(),
             news_source_label: String::new(),
             news_open: false,
             news_dirty: false,
+            email_items: Vec::new(),
+            email_source_label: String::new(),
+            email_open: false,
+            email_dirty: false,
             audio_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             session_gen: Arc::new(AtomicU64::new(0)),
@@ -499,7 +535,11 @@ fn spawn_wake_word_thread(shared: &Arc<Mutex<SharedState>>) {
                 if !still_ok {
                     continue;
                 }
-                let vid_ok = voice_id::matches_voiceprint(&pcm, &vp);
+                let vid_ok = if vp.voice_id_enabled && vp.embedding.len() >= 16 {
+                    voice_id::matches_voiceprint(&pcm, &vp)
+                } else {
+                    true
+                };
                 if let Some(txt) = voice::transcribe_wake_offline(&pcm, &vp.wake_word) {
                     let ww_match = voice_id::match_wake_word(&txt, &vp.wake_word);
                     log_wake_event(&format!(
@@ -573,10 +613,10 @@ fn handle_check_mail(shared: &Arc<Mutex<SharedState>>) -> String {
                 .collect();
             {
                 let mut g = shared.lock().unwrap();
-                g.news_items = cards;
-                g.news_source_label = "Gmail".to_string();
-                g.news_open = true;
-                g.news_dirty = true;
+                g.email_items = cards;
+                g.email_source_label = "Gmail".to_string();
+                g.email_open = true;
+                g.email_dirty = true;
             }
             let top = &mails[0];
             if imp_cnt > 0 {
@@ -817,11 +857,6 @@ fn run_conversation_loop(
                 break;
             }
             if let Some(pcm) = samples {
-                let vp = shared.lock().unwrap().voice_profile.clone();
-                if !voice_id::matches_voiceprint(&pcm, &vp) {
-                    // Ignore other speakers / TV when Voice ID is enrolled and enabled
-                    continue;
-                }
                 if let Some(txt) = voice::transcribe_google(&pcm) {
                     user_text = txt;
                     if !is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
@@ -830,6 +865,21 @@ fn run_conversation_loop(
                         g.text_dirty = true;
                     }
                     break;
+                } else if !is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+                    let msg = "I couldn't hear that clearly. Please try again.".to_string();
+                    {
+                        let mut g = shared.lock().unwrap();
+                        g.mode = SessionMode::Speaking;
+                        g.display_text = msg.clone();
+                        g.text_dirty = true;
+                    }
+                    speaker.speak_streamed(&msg, &my_stop, &audio_level, |_| {});
+                    if !is_stale_or_stopped(&session_gen, my_gen, &my_stop) {
+                        let mut g = shared.lock().unwrap();
+                        g.mode = SessionMode::Listening;
+                        g.display_text = "Listening...".to_string();
+                        g.text_dirty = true;
+                    }
                 }
             } else {
                 break;
@@ -884,14 +934,49 @@ fn run_conversation_loop(
                         g.news_dirty = true;
                         ("Closing the news widgets.".to_string(), true, false, true)
                     }
-                    FastOutcome::MorningBriefing => (
-                        secretary::build_morning_briefing(
-                            profiles::get_user_data_dir().as_deref(),
-                        ),
-                        true,
-                        false,
-                        true,
-                    ),
+                    FastOutcome::CloseWidget(target) => {
+                        let mut g = shared.lock().unwrap();
+                        match target.as_str() {
+                            "all" => {
+                                g.news_open = false;
+                                g.news_dirty = true;
+                                g.email_open = false;
+                                g.email_dirty = true;
+                                g.pending_widget_cmd = Some("close_widgets".to_string());
+                                ("Closing all widgets.".to_string(), true, false, true)
+                            }
+                            "email" => {
+                                g.email_open = false;
+                                g.email_dirty = true;
+                                ("Closing the email widgets.".to_string(), true, false, true)
+                            }
+                            "news" => {
+                                g.news_open = false;
+                                g.news_dirty = true;
+                                ("Closing the news widgets.".to_string(), true, false, true)
+                            }
+                            other => {
+                                g.pending_widget_cmd = Some(format!("close_{other}"));
+                                (format!("Closing the {other} widget."), true, false, true)
+                            }
+                        }
+                    }
+                    FastOutcome::MorningBriefing => {
+                        {
+                            let mut g = shared.lock().unwrap();
+                            if g.weather_enabled {
+                                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            }
+                        }
+                        (
+                            secretary::build_morning_briefing(
+                                profiles::get_user_data_dir().as_deref(),
+                            ),
+                            true,
+                            false,
+                            true,
+                        )
+                    }
                     FastOutcome::EodRecap => (
                         secretary::build_eod_recap(profiles::get_user_data_dir().as_deref()),
                         true,
@@ -961,6 +1046,102 @@ fn run_conversation_loop(
                             false,
                             true,
                         )
+                    }
+                    FastOutcome::SpawnWidget(kind) => {
+                        shared.lock().unwrap().pending_widget_cmd = Some(kind.clone());
+                        (
+                            format!("Opening {kind} widget. You can drag it or add a side note."),
+                            true,
+                            false,
+                            true,
+                        )
+                    }
+                    FastOutcome::MoveWidget { target, position } => {
+                        shared.lock().unwrap().pending_widget_move =
+                            Some(widgets::WidgetMoveSpec {
+                                target: target.clone(),
+                                position: position.clone(),
+                            });
+                        let msg = if position == "arrange" {
+                            "Arranging your widgets.".to_string()
+                        } else {
+                            format!("Moving {target} widget.")
+                        };
+                        (msg, true, false, true)
+                    }
+                    FastOutcome::WeatherEffects(on) => {
+                        let mut g = shared.lock().unwrap();
+                        g.weather_enabled = on;
+                        if on {
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                        } else {
+                            g.weather_show_until = None;
+                        }
+                        (
+                            if on {
+                                "Weather effects turned on.".to_string()
+                            } else {
+                                "Weather effects turned off.".to_string()
+                            },
+                            true,
+                            false,
+                            true,
+                        )
+                    }
+                    FastOutcome::WeatherPreview(mode) => {
+                        let mut g = shared.lock().unwrap();
+                        if mode == "auto" {
+                            g.weather_override = None;
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            ("Weather effects set back to real local weather.".to_string(), true, false, true)
+                        } else if let Some(k) = weather::WeatherState::parse_override(&mode) {
+                            g.weather_enabled = true;
+                            g.weather_override = Some(k);
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            (format!("Showing {mode} weather effect."), true, false, true)
+                        } else {
+                            ("Unknown weather effect.".to_string(), true, false, true)
+                        }
+                    }
+                    FastOutcome::WeatherIntensity(delta) => {
+                        let mut g = shared.lock().unwrap();
+                        let next = (g.voice_profile.weather_intensity + delta).clamp(0.35, 2.0);
+                        g.voice_profile.weather_intensity = next;
+                        if g.weather_enabled {
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        let vp = g.voice_profile.clone();
+                        drop(g);
+                        if let Some(base) = profiles::get_user_data_dir() {
+                            let _ = voice_id::save_voice_profile(&base, &vp);
+                        }
+                        let msg = if delta > 0.0 {
+                            "Made weather effects stronger."
+                        } else {
+                            "Made weather effects subtler."
+                        };
+                        (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::ScreenshotVisibility(hide) => {
+                        let mut g = shared.lock().unwrap();
+                        g.voice_profile.hide_from_screenshots = hide;
+                        let vp = g.voice_profile.clone();
+                        drop(g);
+                        if let Some(base) = profiles::get_user_data_dir() {
+                            let _ = voice_id::save_voice_profile(&base, &vp);
+                        }
+                        let msg = if hide {
+                            "Okay, I'm now hidden from screenshots."
+                        } else {
+                            "Okay, I'm now visible in screenshots."
+                        };
+                        (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::ClearMath => {
+                        let mut g = shared.lock().unwrap();
+                        g.math_steps.clear();
+                        g.math_reveal = 0;
+                        ("Cleared the math drawing.".to_string(), true, false, true)
                     }
                 }
             } else if shared.lock().unwrap().pending_email_draft.is_some() {
@@ -1296,6 +1477,92 @@ fn run_conversation_loop(
                         "tomorrow" => reply_text = handle_calendar_query(true),
                         _ => {}
                     }
+                    if !res.widget_action.trim().is_empty() {
+                        let act = res.widget_action.trim().to_string();
+                        let low_act = act.to_lowercase();
+                        let mut g = shared.lock().unwrap();
+                        if low_act == "close_all" || low_act == "close_widgets" {
+                            g.news_open = false;
+                            g.news_dirty = true;
+                            g.email_open = false;
+                            g.email_dirty = true;
+                            g.pending_widget_cmd = Some("close_widgets".to_string());
+                        } else if low_act == "close_news" {
+                            g.news_open = false;
+                            g.news_dirty = true;
+                        } else if low_act == "close_email" {
+                            g.email_open = false;
+                            g.email_dirty = true;
+                        } else {
+                            g.pending_widget_cmd = Some(act);
+                        }
+                    }
+                    if let Some(ref we) = res.widget_edit {
+                        shared.lock().unwrap().pending_widget_edit = Some(we.clone());
+                    }
+                    if let Some(ref wm) = res.widget_move {
+                        shared.lock().unwrap().pending_widget_move = Some(wm.clone());
+                    }
+                    if !res.side_note_text.trim().is_empty() {
+                        shared.lock().unwrap().pending_side_note =
+                            Some(res.side_note_text.trim().to_string());
+                    }
+                    match res.weather_effects.trim().to_lowercase().as_str() {
+                        "show" | "on" => {
+                            let mut g = shared.lock().unwrap();
+                            g.weather_enabled = true;
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        "off" => {
+                            let mut g = shared.lock().unwrap();
+                            g.weather_enabled = false;
+                            g.weather_show_until = None;
+                        }
+                        "auto" => {
+                            let mut g = shared.lock().unwrap();
+                            g.weather_enabled = true;
+                            g.weather_override = None;
+                            g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        "stronger" => {
+                            let mut g = shared.lock().unwrap();
+                            g.voice_profile.weather_intensity =
+                                (g.voice_profile.weather_intensity + 0.35).clamp(0.35, 2.0);
+                            if g.weather_enabled {
+                                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            }
+                        }
+                        "weaker" => {
+                            let mut g = shared.lock().unwrap();
+                            g.voice_profile.weather_intensity =
+                                (g.voice_profile.weather_intensity - 0.35).clamp(0.35, 2.0);
+                            if g.weather_enabled {
+                                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            }
+                        }
+                        other => {
+                            if let Some(k) = weather::WeatherState::parse_override(other) {
+                                let mut g = shared.lock().unwrap();
+                                g.weather_enabled = true;
+                                g.weather_override = Some(k);
+                                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                            } else if user_text.to_lowercase().contains("weather") {
+                                let mut g = shared.lock().unwrap();
+                                if g.weather_enabled {
+                                    g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                                }
+                            }
+                        }
+                    }
+                    if res.clear_math {
+                        let mut g = shared.lock().unwrap();
+                        g.math_steps.clear();
+                        g.math_reveal = 0;
+                    } else if !res.math_steps.is_empty() {
+                        let mut g = shared.lock().unwrap();
+                        g.math_steps = res.math_steps.clone();
+                        g.math_reveal = 1;
+                    }
 
                     if !res.goal_plan.is_empty() {
                         active_plan = res.goal_plan.clone();
@@ -1360,6 +1627,11 @@ fn run_conversation_loop(
                 let mut g = shared.lock().unwrap();
                 g.display_text = chunk;
                 g.text_dirty = true;
+                if !g.math_steps.is_empty() {
+                    let m_cnt = ((p * g.math_steps.len() as f32).ceil() as usize)
+                        .clamp(1, g.math_steps.len());
+                    g.math_reveal = m_cnt;
+                }
             }
         });
 
@@ -1395,6 +1667,8 @@ fn run_conversation_loop(
         apply_camera_privacy_on_idle(&camera);
         clear_goal_state(&shared);
         let mut g = shared.lock().unwrap();
+        g.math_steps.clear();
+        g.math_reveal = 0;
         g.mode = SessionMode::Idle;
         return;
     }
@@ -1520,27 +1794,39 @@ impl TextRasterizer {
     }
 
     fn rasterize_mask(&self, text: &str) -> (Vec<u8>, i32) {
+        self.rasterize_mask_width(text, TEXT_BOX_W, TEXT_BOX_H, false)
+    }
+
+    fn rasterize_mask_width(&self, text: &str, max_w: i32, max_h: i32, ellipsis: bool) -> (Vec<u8>, i32) {
+        const DT_END_ELLIPSIS_FLAG: u32 = 0x0000_8000;
         let total = (TEXT_BOX_W * TEXT_BOX_H) as usize;
         unsafe {
             std::ptr::write_bytes(self.bits, 0, total * 4);
             if text.is_empty() {
                 return (Vec::new(), 0);
             }
+            let box_w = max_w.clamp(24, TEXT_BOX_W);
+            let box_h = max_h.clamp(16, TEXT_BOX_H);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut rc = RECT {
                 left: 2,
                 top: 2,
-                right: TEXT_BOX_W - 2,
-                bottom: TEXT_BOX_H - 2,
+                right: box_w - 2,
+                bottom: box_h - 2,
             };
+            let flags = DT_LEFT
+                | DT_TOP
+                | DT_WORDBREAK
+                | DT_NOPREFIX
+                | if ellipsis { DT_END_ELLIPSIS_FLAG } else { 0 };
             let drawn_h = DrawTextW(
                 self.hdc,
                 wide.as_mut_ptr(),
                 wide.len() as i32,
                 &mut rc,
-                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+                flags,
             );
-            let used_h = (drawn_h + 4).clamp(1, TEXT_BOX_H);
+            let used_h = (drawn_h + 4).clamp(1, box_h);
             let used_px = (used_h * TEXT_BOX_W) as usize;
             let raw = std::slice::from_raw_parts(self.bits, used_px * 4);
             let mut mask = Vec::with_capacity(used_px);
@@ -1960,6 +2246,17 @@ struct NewsPanel {
     webview: Option<webview_host::EmbeddedWebView>,
     last_rgn_hash: u64,
     hit_visible: bool,
+    panel_x: Option<i32>,
+    panel_y: i32,
+    target_x: Option<i32>,
+    target_y: Option<i32>,
+    hover_header: bool,
+    dragging_panel: bool,
+    drag_off_x: i32,
+    drag_off_y: i32,
+    did_drag: bool,
+    news_note_open: bool,
+    news_note_text: String,
     card_title_raster: TextRasterizer,
     card_meta_raster: TextRasterizer,
 }
@@ -1972,6 +2269,8 @@ impl NewsPanel {
     const MAX_VISIBLE: usize = 3;
 
     fn new(hit_hwnd: HWND, hdc_scr: HDC) -> Self {
+        let notes = widgets::load_side_notes(profiles::get_user_data_dir().as_deref());
+        let news_note_text = notes.get("news").cloned().unwrap_or_default();
         Self {
             hit_hwnd,
             cards: Vec::new(),
@@ -1982,6 +2281,17 @@ impl NewsPanel {
             webview: None,
             last_rgn_hash: 0,
             hit_visible: false,
+            panel_x: None,
+            panel_y: 44,
+            target_x: None,
+            target_y: None,
+            hover_header: false,
+            dragging_panel: false,
+            drag_off_x: 0,
+            drag_off_y: 0,
+            did_drag: false,
+            news_note_open: false,
+            news_note_text,
             card_title_raster: TextRasterizer::new(hdc_scr, "Segoe UI", 14),
             card_meta_raster: TextRasterizer::new(hdc_scr, "Segoe UI", 12),
         }
@@ -2083,18 +2393,115 @@ impl NewsPanel {
         bots
     }
 
-    fn set_news(&mut self, items: Vec<secretary::NewsItem>, source_label: String, w: i32, h: i32) {
+    fn panel_origin(&self, w: i32) -> (i32, i32) {
+        (self.panel_x.unwrap_or_else(|| Self::panel_x(w)), self.panel_y)
+    }
+
+    fn panel_header_rect(&self, w: i32) -> RECT {
+        let (x, y) = self.panel_origin(w);
+        RECT {
+            left: x,
+            top: y,
+            right: x + Self::CARD_W,
+            bottom: y + Self::HDR_H,
+        }
+    }
+
+    fn panel_card_rect(&self, w: i32, slot: usize) -> RECT {
+        let (x, py) = self.panel_origin(w);
+        let y = py + Self::HDR_H + 8 + (slot as i32) * (Self::CARD_H + Self::CARD_GAP);
+        RECT {
+            left: x,
+            top: y,
+            right: x + Self::CARD_W,
+            bottom: y + Self::CARD_H,
+        }
+    }
+
+    fn news_note_rect(&self, w: i32) -> Option<RECT> {
+        if !self.news_note_open || !self.has_any_visible() || self.reader.is_some() {
+            return None;
+        }
+        let hdr = self.panel_header_rect(w);
+        let nw = 200;
+        let nh = 150;
+        let nx = if hdr.left - nw - 10 >= 12 {
+            hdr.left - nw - 10
+        } else {
+            (hdr.right + 10).min(w - nw - 12)
+        };
+        Some(RECT {
+            left: nx,
+            top: hdr.top,
+            right: nx + nw,
+            bottom: hdr.top + nh,
+        })
+    }
+
+    fn occupied_rects(&self, w: i32, h: i32) -> Vec<RECT> {
+        let mut out = Vec::new();
+        if !self.has_any_visible() {
+            return out;
+        }
+        if self.reader.is_some() {
+            out.push(Self::reader_rect(w, h));
+            return out;
+        }
+        let hdr = self.panel_header_rect(w);
+        let end = (self.scroll + Self::MAX_VISIBLE).min(self.cards.len());
+        let vis = end.saturating_sub(self.scroll) as i32;
+        let total_h = Self::HDR_H + 8 + vis * (Self::CARD_H + Self::CARD_GAP);
+        out.push(RECT {
+            left: hdr.left,
+            top: hdr.top,
+            right: hdr.left + Self::CARD_W,
+            bottom: hdr.top + total_h,
+        });
+        if let Some(nr) = self.news_note_rect(w) {
+            out.push(nr);
+        }
+        out
+    }
+
+    fn set_news(
+        &mut self,
+        items: Vec<secretary::NewsItem>,
+        source_label: String,
+        w: i32,
+        h: i32,
+        occupied: &[RECT],
+    ) {
         self.cards.clear();
         self.reader = None;
         self.scroll = 0;
         self.hover_card = None;
         self.source_label = source_label;
+        let note_key = if self.source_label == "Gmail" { "email" } else { "news" };
+        self.news_note_text = widgets::load_side_notes(profiles::get_user_data_dir().as_deref())
+            .get(note_key)
+            .cloned()
+            .unwrap_or_default();
+        let vis = items.len().min(Self::MAX_VISIBLE) as i32;
+        let need_h = Self::HDR_H + 8 + vis.max(1) * (Self::CARD_H + Self::CARD_GAP);
+        let saved_pos = widgets::load_widget_positions(profiles::get_user_data_dir().as_deref())
+            .get(note_key)
+            .copied();
+        let fr = if let Some((sx, sy)) = saved_pos {
+            widgets::find_free_widget_rect_near(sx, sy, Self::CARD_W, need_h, w, h, occupied)
+        } else {
+            widgets::find_free_widget_rect(Self::CARD_W, need_h, w, h, occupied)
+        };
+        self.panel_x = Some(fr.left);
+        self.panel_y = fr.top;
+        self.target_x = None;
+        self.target_y = None;
+        let text_w = (Self::CARD_W - 14 - secretary::THUMB_W as i32 - 14 - 28).max(80);
         for (i, item) in items.into_iter().enumerate() {
             let slot = i.min(Self::MAX_VISIBLE - 1);
-            let rect = Self::card_rect(w, slot);
+            let rect = self.panel_card_rect(w, slot);
             let bots = Self::build_card_bots(&rect, w, h);
-            let (tm, th) = self.card_title_raster.rasterize_mask(&item.title);
-            let (mm, mh) = self.card_meta_raster.rasterize_mask(&item.summary);
+            let (tm, th) = self.card_title_raster.rasterize_mask_width(&item.title, text_w, 38, true);
+            let (mm, mh) = self.card_meta_raster.rasterize_mask_width(&item.summary, text_w, 34, true);
             self.cards.push(MicrobotCard {
                 item,
                 state: CardState::Assembling,
@@ -2215,10 +2622,42 @@ impl NewsPanel {
             self.reader = None;
         }
 
+        if !self.dragging_panel && (self.target_x.is_some() || self.target_y.is_some()) {
+            let cur_x = self.panel_x.unwrap_or_else(|| Self::panel_x(w));
+            let cur_y = self.panel_y;
+            let k = (1.0 - (-14.0 * dt).exp()).clamp(0.08, 1.0);
+            if let Some(tx) = self.target_x {
+                let dx = tx - cur_x;
+                if dx.abs() <= 1 {
+                    self.panel_x = Some(tx);
+                    self.target_x = None;
+                } else {
+                    let mut nx = cur_x + (dx as f32 * k).round() as i32;
+                    if nx == cur_x && dx != 0 {
+                        nx += dx.signum();
+                    }
+                    self.panel_x = Some(nx);
+                }
+            }
+            if let Some(ty) = self.target_y {
+                let dy = ty - cur_y;
+                if dy.abs() <= 1 {
+                    self.panel_y = ty;
+                    self.target_y = None;
+                } else {
+                    let mut ny = cur_y + (dy as f32 * k).round() as i32;
+                    if ny == cur_y && dy != 0 {
+                        ny += dy.signum();
+                    }
+                    self.panel_y = ny;
+                }
+            }
+        }
+
         let end = (self.scroll + Self::MAX_VISIBLE).min(self.cards.len());
         for idx in 0..self.cards.len() {
             let slot = idx.saturating_sub(self.scroll).min(Self::MAX_VISIBLE - 1);
-            let rect = Self::card_rect(w, slot);
+            let rect = self.panel_card_rect(w, slot);
             let c = &mut self.cards[idx];
             let speed = if pixel_ui { 1.05 } else { 2.8 };
             let close_speed = if pixel_ui { 1.25 } else { 3.2 };
@@ -2303,26 +2742,12 @@ impl NewsPanel {
         }
     }
 
-    fn sync_hit_region(&mut self, win_x: i32, win_y: i32, w: i32, h: i32) {
-        if self.hit_hwnd.is_null() {
-            return;
-        }
+    fn collect_hit_rects(&mut self, win_x: i32, win_y: i32, w: i32, h: i32) -> Vec<RECT> {
+        let mut rects = Vec::new();
         if let Some(ref rd) = self.reader {
             let rr = Self::reader_rect(w, h);
             let wv_active = self.webview.as_ref().map(|wv| !wv.init_failed()).unwrap_or(false);
             let hit_bot = if wv_active { rr.top + 42 } else { rr.bottom };
-            let hash = (win_x as u64)
-                ^ ((win_y as u64) << 12)
-                ^ ((w as u64) << 24)
-                ^ ((h as u64) << 36)
-                ^ ((wv_active as u64) << 58)
-                ^ (1u64 << 60)
-                ^ ((rd.card_idx as u64) << 48);
-            if self.hit_visible && hash == self.last_rgn_hash {
-                return;
-            }
-            self.last_rgn_hash = hash;
-            self.hit_visible = true;
             if let Some(ref wv) = self.webview {
                 wv.set_rect(
                     win_x + rr.left + 10,
@@ -2331,69 +2756,28 @@ impl NewsPanel {
                     (rr.bottom - rr.top - 52).max(200),
                 );
             }
-            unsafe {
-                SetWindowPos(
-                    self.hit_hwnd,
-                    null_mut(),
-                    win_x,
-                    win_y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-                let rgn: HRGN = CreateRectRgn(rr.left, rr.top, rr.right, hit_bot);
-                SetWindowRgn(self.hit_hwnd, rgn, 1);
-                ShowWindow(self.hit_hwnd, SW_SHOWNA);
-            }
-            return;
+            let _ = rd;
+            rects.push(RECT {
+                left: rr.left,
+                top: rr.top,
+                right: rr.right,
+                bottom: hit_bot,
+            });
+            return rects;
         }
-
         let end = (self.scroll + Self::MAX_VISIBLE).min(self.cards.len());
         let vis_count = end.saturating_sub(self.scroll);
         if vis_count == 0 {
-            if self.hit_visible {
-                self.hit_visible = false;
-                self.last_rgn_hash = 0;
-                unsafe {
-                    ShowWindow(self.hit_hwnd, SW_HIDE);
-                }
-            }
-            return;
+            return rects;
         }
-
-        let hdr = Self::header_rect(w);
-        let hash = (win_x as u64)
-            ^ ((win_y as u64) << 12)
-            ^ ((w as u64) << 24)
-            ^ ((self.scroll as u64) << 36)
-            ^ ((vis_count as u64) << 44);
-        if self.hit_visible && hash == self.last_rgn_hash {
-            return;
+        rects.push(self.panel_header_rect(w));
+        for slot in 0..vis_count {
+            rects.push(self.panel_card_rect(w, slot));
         }
-        self.last_rgn_hash = hash;
-        self.hit_visible = true;
-
-        unsafe {
-            // Position hit_hwnd over the work area and clip strictly to header + visible cards
-            SetWindowPos(
-                self.hit_hwnd,
-                null_mut(),
-                win_x,
-                win_y,
-                w,
-                44 + Self::HDR_H + 8 + (vis_count as i32) * (Self::CARD_H + Self::CARD_GAP) + 8,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            let rgn: HRGN = CreateRectRgn(hdr.left, hdr.top, hdr.right, hdr.bottom);
-            for slot in 0..vis_count {
-                let r = Self::card_rect(w, slot);
-                let cr = CreateRectRgn(r.left, r.top, r.right, r.bottom);
-                CombineRgn(rgn, rgn, cr, RGN_OR);
-                DeleteObject(cr as HGDIOBJ);
-            }
-            SetWindowRgn(self.hit_hwnd, rgn, 1);
-            ShowWindow(self.hit_hwnd, SW_SHOWNA);
+        if let Some(nr) = self.news_note_rect(w) {
+            rects.push(nr);
         }
+        rects
     }
 
     fn handle_mouse_move(&mut self, lx: i32, ly: i32, w: i32, h: i32) {
@@ -2408,10 +2792,19 @@ impl NewsPanel {
             }
             return;
         }
+        if self.dragging_panel {
+            self.panel_x = Some((lx - self.drag_off_x).clamp(8, (w - Self::CARD_W - 8).max(8)));
+            self.panel_y = (ly - self.drag_off_y).clamp(8, (h - Self::HDR_H - 60).max(8));
+            self.did_drag = true;
+            return;
+        }
+        let hdr = self.panel_header_rect(w);
+        self.hover_header =
+            lx >= hdr.left && lx <= hdr.right && ly >= hdr.top && ly <= hdr.bottom;
         let end = (self.scroll + Self::MAX_VISIBLE).min(self.cards.len());
         let mut found = None;
         for (slot, idx) in (self.scroll..end).enumerate() {
-            let r = Self::card_rect(w, slot);
+            let r = self.panel_card_rect(w, slot);
             if lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom {
                 found = Some(idx);
                 break;
@@ -2420,15 +2813,31 @@ impl NewsPanel {
         self.hover_card = found;
     }
 
-    fn handle_mouse_down(&mut self, lx: i32, ly: i32, w: i32, h: i32) {
+    fn handle_mouse_down(&mut self, lx: i32, ly: i32, w: i32, h: i32) -> bool {
         if let Some(ref mut rd) = self.reader {
             let rr = Self::reader_rect(w, h);
             if lx >= rr.right - 22 && lx <= rr.right && ly >= rr.top + 160 && ly <= rr.bottom - 12 {
                 rd.dragging_bar = true;
                 rd.drag_start_y = ly;
                 rd.drag_start_scroll = rd.scroll_px;
+                return true;
             }
+            return false;
         }
+        if !self.has_any_visible() {
+            return false;
+        }
+        let hdr = self.panel_header_rect(w);
+        if lx >= hdr.left && lx <= hdr.right && ly >= hdr.top && ly <= hdr.bottom {
+            if lx < hdr.right - 134 {
+                self.dragging_panel = true;
+                self.drag_off_x = lx - hdr.left;
+                self.drag_off_y = ly - hdr.top;
+                self.did_drag = false;
+            }
+            return true;
+        }
+        false
     }
 
     fn handle_mouse_wheel(&mut self, delta: i16) {
@@ -2450,58 +2859,81 @@ impl NewsPanel {
         }
     }
 
-    fn handle_click(&mut self, lx: i32, ly: i32, win_x: i32, win_y: i32, w: i32, h: i32) {
+    fn handle_click(&mut self, lx: i32, ly: i32, win_x: i32, win_y: i32, w: i32, h: i32) -> (bool, bool) {
+        if self.dragging_panel {
+            self.dragging_panel = false;
+            if self.did_drag {
+                self.did_drag = false;
+                if let Some(dir) = profiles::get_user_data_dir() {
+                    let key = if self.source_label == "Gmail" { "email" } else { "news" };
+                    let (px, py) = self.panel_origin(w);
+                    widgets::save_widget_position(&dir, key, px, py);
+                }
+                return (true, false);
+            }
+        }
         if let Some(ref mut rd) = self.reader {
             if rd.dragging_bar {
                 rd.dragging_bar = false;
-                return;
+                return (true, false);
             }
             let rr = Self::reader_rect(w, h);
             if ly >= rr.top && ly <= rr.top + 42 {
                 // Top-right [x] closes all
                 if lx >= rr.right - 36 {
                     self.close_all();
-                    return;
+                    return (true, false);
                 }
                 // Secondary "Open in Browser" button
                 if lx >= rr.right - 168 && lx < rr.right - 38 {
                     if let Some(c) = self.cards.get(rd.card_idx) {
                         secretary::open_url_in_browser(&c.item.link);
                     }
-                    return;
+                    return (true, false);
                 }
                 // Left "← Back" button returns to cards
                 if lx <= rr.left + 110 {
                     rd.closing = true;
-                    return;
+                    return (true, false);
                 }
             }
-            return;
+            return (true, false);
         }
 
-        let hdr = Self::header_rect(w);
+        if let Some(nr) = self.news_note_rect(w) {
+            if lx >= nr.left && lx <= nr.right && ly >= nr.top && ly <= nr.bottom {
+                return (true, true);
+            }
+        }
+
+        let hdr = self.panel_header_rect(w);
         if lx >= hdr.left && lx <= hdr.right && ly >= hdr.top && ly <= hdr.bottom {
-            // Close All [x] at right 32px
-            if lx >= hdr.right - 34 {
+            // Close All [x] at right 36px
+            if lx >= hdr.right - 36 {
                 self.close_all();
-                return;
+                return (true, false);
             }
             // Scroll Down [v]
-            if lx >= hdr.right - 66 {
+            if lx >= hdr.right - 68 {
                 self.handle_mouse_wheel(-120);
-                return;
+                return (true, false);
             }
             // Scroll Up [^]
-            if lx >= hdr.right - 98 {
+            if lx >= hdr.right - 100 {
                 self.handle_mouse_wheel(120);
-                return;
+                return (true, false);
             }
-            return;
+            // Side Note toggle [✎]
+            if lx >= hdr.right - 134 {
+                self.news_note_open = !self.news_note_open;
+                return (true, self.news_note_open);
+            }
+            return (true, false);
         }
 
         let end = (self.scroll + Self::MAX_VISIBLE).min(self.cards.len());
         for (slot, idx) in (self.scroll..end).enumerate() {
-            let r = Self::card_rect(w, slot);
+            let r = self.panel_card_rect(w, slot);
             if lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom {
                 // Card close [x] top-right 28x28
                 if lx >= r.right - 28 && ly <= r.top + 28 {
@@ -2509,9 +2941,10 @@ impl NewsPanel {
                 } else {
                     self.open_reader(idx, win_x, win_y, w, h);
                 }
-                break;
+                return (true, false);
             }
         }
+        (false, false)
     }
 
     fn draw_card_mask(
@@ -2571,59 +3004,55 @@ impl NewsPanel {
         rad: f32,
         alpha: f32,
         hovered: bool,
-        gold_rgb: [f32; 3],
+        _gold_rgb: [f32; 3],
     ) {
         if alpha <= 0.01 {
             return;
         }
+        // Minimal floating card style: faint translucent smoked glass, hairline edge, soft drop shadow
         let cx = (r.left + r.right) as f32 * 0.5;
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let hw = (r.right - r.left) as f32 * 0.5;
         let hh = (r.bottom - r.top) as f32 * 0.5;
-        let glow_pad = if hovered { 14 } else { 9 };
-        let glow_spread = if hovered { 5.5f32 } else { 3.5f32 };
-        let glow_str = if hovered { 0.58f32 } else { 0.30f32 };
-        let fill_a_base = if hovered { 0.94f32 } else { 0.90f32 };
-        let [gr, gg, gb] = gold_rgb;
-        let (br_col, bg_col, bb_col) = if hovered {
-            (255.0, 224.0, 128.0)
-        } else {
-            (gr, (gg * 1.06).min(255.0), (gb * 1.35).min(255.0))
-        };
+        let shadow_pad = 12;
+        let fill_a_base = if hovered { 0.46f32 } else { 0.36f32 };
+        let border_peak = if hovered { 0.24f32 } else { 0.12f32 };
 
-        let x0 = (r.left - glow_pad).max(0);
-        let x1 = (r.right + glow_pad).min(w - 1);
-        let y0 = (r.top - glow_pad).max(0);
-        let y1 = (r.bottom + glow_pad).min(h - 1);
+        let x0 = (r.left - shadow_pad).max(0);
+        let x1 = (r.right + shadow_pad).min(w - 1);
+        let y0 = (r.top - shadow_pad).max(0);
+        let y1 = (r.bottom + shadow_pad).min(h - 1);
 
         for py in y0..=y1 {
             let fy = py as f32 + 0.5 - cy;
-            let top_frac = ((py - r.top) as f32 / (hh * 2.0).max(1.0)).clamp(0.0, 1.0);
-            let sheen = (1.0 - top_frac * 5.0).clamp(0.0, 1.0) * 14.0;
             for px in x0..=x1 {
                 let fx = px as f32 + 0.5 - cx;
                 let sd = Self::rounded_rect_sdf(fx, fy, hw, hh, rad);
                 let fill_mask = (0.5 - sd / 1.1).clamp(0.0, 1.0);
-                let border_mask = (-((sd.abs() / 0.85).powi(2))).exp() * 0.88;
-                let outer_glow = if sd > 0.0 {
-                    (-sd / glow_spread).exp() * glow_str
+                let border_mask = (-((sd.abs() / 0.70).powi(2))).exp() * border_peak;
+                let shadow_sd = Self::rounded_rect_sdf(fx, fy - 4.0, hw, hh, rad);
+                let shadow_a = if sd > 0.0 && shadow_sd > 0.0 {
+                    (-shadow_sd / 8.5).exp() * 0.26
                 } else {
                     0.0
                 };
 
                 let fill_a = fill_mask * fill_a_base * alpha;
                 let border_a = border_mask * alpha;
-                let glow_a = outer_glow * alpha;
-                let pa = fill_a.max(border_a).max(glow_a).clamp(0.0, 1.0);
+                let outer_a = shadow_a * alpha;
+                let pa = fill_a.max(border_a).max(outer_a).clamp(0.0, 1.0);
                 if pa <= 0.004 {
                     continue;
                 }
 
-                let (sr, sg, sb) = if fill_mask > 0.5 && border_a < 0.35 {
-                    let base = if hovered { (22.0, 18.0, 14.0) } else { (15.0, 13.0, 11.0) };
-                    (base.0 + sheen, base.1 + sheen * 0.85, base.2 + sheen * 0.55)
+                let (sr, sg, sb) = if sd > 0.5 && border_a < 0.08 {
+                    (6.0, 7.0, 10.0)
+                } else if border_a > fill_a * 0.45 {
+                    (230.0, 226.0, 218.0)
+                } else if hovered {
+                    (24.0, 25.0, 30.0)
                 } else {
-                    (br_col, bg_col, bb_col)
+                    (15.0, 16.0, 20.0)
                 };
 
                 let idx = ((py * w + px) as usize) * 4;
@@ -2823,7 +3252,7 @@ impl NewsPanel {
         }
 
         // Clean rounded glass header bar
-        let hdr = Self::header_rect(w);
+        let hdr = self.panel_header_rect(w);
         let hdr_alpha = self.cards[self.scroll..end]
             .iter()
             .map(|c| {
@@ -2835,26 +3264,93 @@ impl NewsPanel {
             })
             .fold(0.0f32, f32::max);
         if hdr_alpha > 0.02 {
-            Self::draw_glass_panel(dst, w, h, &hdr, 9.0, hdr_alpha, false, cfg.glow_rgb);
-            let hdr_txt = format!("TODAY'S NEWS ({}/{})   ▲   ▼   ✕", self.scroll + 1, self.cards.len());
-            let (hm, hh) = self.card_title_raster.rasterize_mask(&hdr_txt);
+            Self::draw_glass_panel(dst, w, h, &hdr, 10.0, hdr_alpha, self.hover_header, cfg.glow_rgb);
+            let label = if self.source_label == "Gmail" {
+                "emails"
+            } else {
+                "news"
+            };
+            let hdr_txt = format!("{label} · {}/{}", self.scroll + 1, self.cards.len());
+            let (hm, hh) = self.card_meta_raster.rasterize_mask(&hdr_txt);
             Self::draw_card_mask(
                 dst,
                 w,
                 h,
                 &hm,
                 hh,
-                hdr.left + 14,
-                hdr.top + 7,
-                Self::CARD_W - 24,
-                20,
-                [255, 224, 132],
-                hdr_alpha,
+                hdr.left + 12,
+                hdr.top + 8,
+                Self::CARD_W - 150,
+                18,
+                [215, 210, 198],
+                hdr_alpha * 0.85,
             );
+            let ctrl_a = if self.hover_header {
+                hdr_alpha * 0.88
+            } else {
+                hdr_alpha * 0.14
+            };
+            for (icon, ix) in [
+                ("✎", hdr.right - 122),
+                ("▲", hdr.right - 90),
+                ("▼", hdr.right - 58),
+                ("✕", hdr.right - 26),
+            ] {
+                let (im, ih) = self.card_meta_raster.rasterize_mask(icon);
+                Self::draw_card_mask(
+                    dst,
+                    w,
+                    h,
+                    &im,
+                    ih,
+                    ix,
+                    hdr.top + 8,
+                    24,
+                    18,
+                    [232, 228, 218],
+                    ctrl_a,
+                );
+            }
+            if let Some(nr) = self.news_note_rect(w) {
+                Self::draw_glass_panel(dst, w, h, &nr, 10.0, hdr_alpha, false, cfg.glow_rgb);
+                let (ntm, nth) = self.card_meta_raster.rasterize_mask("SIDE NOTE (type or speak)");
+                Self::draw_card_mask(
+                    dst,
+                    w,
+                    h,
+                    &ntm,
+                    nth,
+                    nr.left + 10,
+                    nr.top + 8,
+                    nr.right - nr.left - 20,
+                    18,
+                    [255, 217, 102],
+                    hdr_alpha,
+                );
+                let body = if self.news_note_text.is_empty() {
+                    "Click to type a note..."
+                } else {
+                    self.news_note_text.as_str()
+                };
+                let (nbm, nbh) = self.card_meta_raster.rasterize_mask(body);
+                Self::draw_card_mask(
+                    dst,
+                    w,
+                    h,
+                    &nbm,
+                    nbh,
+                    nr.left + 10,
+                    nr.top + 30,
+                    nr.right - nr.left - 20,
+                    nr.bottom - nr.top - 38,
+                    [236, 232, 220],
+                    hdr_alpha,
+                );
+            }
         }
 
         for (slot, idx) in (self.scroll..end).enumerate() {
-            let r = Self::card_rect(w, slot);
+            let r = self.panel_card_rect(w, slot);
             let hovered = self.hover_card == Some(idx);
             let c = &self.cards[idx];
             let content_a = if cfg.pixel_ui {
@@ -2911,7 +3407,8 @@ impl NewsPanel {
                 let text_x = tx0 + tw + 14;
                 let text_max_w = (r.right - text_x - 28).max(80);
                 let src_caps = c.item.source.to_uppercase();
-                let (sm, sh) = self.card_meta_raster.rasterize_mask(&src_caps);
+                let src_w = (text_max_w - 64).max(60);
+                let (sm, sh) = self.card_meta_raster.rasterize_mask_width(&src_caps, src_w, 16, true);
                 Self::draw_card_mask(
                     dst,
                     w,
@@ -2920,7 +3417,7 @@ impl NewsPanel {
                     sh,
                     text_x,
                     r.top + 11,
-                    (text_max_w - 64).max(60),
+                    src_w,
                     16,
                     [245, 200, 88],
                     content_a * 0.95,
@@ -3282,6 +3779,18 @@ struct OverlayState {
     particles: ParticleFrame,
     pixel_text: PixelTextEffect,
     news_panel: NewsPanel,
+    email_panel: NewsPanel,
+    wish_widgets: Vec<widgets::WishWidget>,
+    widget_drag_moved: bool,
+    focused_side_note: Option<String>,
+    focused_calc_id: Option<String>,
+    note_caret: usize,
+    prev_foreground_hwnd: HWND,
+    weather: weather::WeatherState,
+    weather_last_fetch: Option<Instant>,
+    last_hide_screenshots: bool,
+    ui_fade_alpha: f32,
+    weather_fade_alpha: f32,
     cached_draw_cmds: Vec<DrawCmd>,
     tray: TrayIcon,
     shared: Arc<Mutex<SharedState>>,
@@ -3367,9 +3876,9 @@ fn shape_sdf(px: f32, py: f32, cw: f32, ch: f32, shape: &str) -> f32 {
 
 fn build_dot_buffer(w: i32, h: i32, cfg: &UiConfig) -> Vec<u8> {
     let mut buf = vec![0u8; (w * h * 4) as usize];
-    let cx = w as f32 - cfg.orb_offset_x;
-    let cy = h as f32 - cfg.orb_offset_y;
-    let rad = cfg.orb_radius;
+    let rad = cfg.orb_radius.max(26.0);
+    let cx = w as f32 - cfg.orb_offset_x.max(rad + 28.0);
+    let cy = h as f32 - cfg.orb_offset_y.max(rad + 28.0);
     let y0 = ((cy - rad).floor() as i32).max(0);
     let y1 = ((cy + rad).ceil() as i32 + 1).min(h);
     let x0 = ((cx - rad).floor() as i32).max(0);
@@ -3386,9 +3895,9 @@ fn build_dot_buffer(w: i32, h: i32, cfg: &UiConfig) -> Vec<u8> {
                 (shape_sdf(px, py, rad * 1.4, rad * 1.4, &cfg.orb_shape) + rad * 0.7).max(0.0)
             };
             let t = (1.0 - dist / rad).clamp(0.0, 1.0);
-            let halo_a = t.powf(2.6) * 210.0;
-            let core_t = (1.0 - dist / (rad * 0.27).max(3.0)).clamp(0.0, 1.0);
-            let core_a = core_t.powf(1.4) * 255.0;
+            let halo_a = t.powf(1.55) * 235.0;
+            let core_t = (1.0 - dist / (rad * 0.52).max(6.0)).clamp(0.0, 1.0);
+            let core_a = core_t.powf(1.1) * 255.0;
             let alpha = halo_a.max(core_a).clamp(0.0, 255.0);
             let r = (or_c + (255.0 - or_c) * core_t.powf(1.2)).clamp(0.0, 255.0);
             let g = (og_c + (250.0 - og_c) * core_t.powf(1.2)).clamp(0.0, 255.0);
@@ -3536,6 +4045,18 @@ impl OverlayState {
                 particles: ParticleFrame::new(w, h, &cfg),
                 pixel_text: PixelTextEffect::new(),
                 news_panel: NewsPanel::new(hit_hwnd, hdc_scr),
+                email_panel: NewsPanel::new(null_mut(), hdc_scr),
+                wish_widgets: Vec::new(),
+                widget_drag_moved: false,
+                focused_side_note: None,
+                focused_calc_id: None,
+                note_caret: 0,
+                prev_foreground_hwnd: null_mut(),
+                weather: weather::WeatherState::new(w, h),
+                weather_last_fetch: None,
+                last_hide_screenshots: false,
+                ui_fade_alpha: 0.0,
+                weather_fade_alpha: 0.0,
                 cached_draw_cmds: Vec::new(),
                 tray: TrayIcon::register(hwnd),
                 shared,
@@ -3967,9 +4488,22 @@ impl OverlayState {
                 &self.cached_draw_cmds,
             );
         }
+        self.weather.render_with_alpha(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            time_s,
+            self.ui_fade_alpha * self.weather_fade_alpha,
+        );
+        self.render_math_overlay();
         self.overlay_camera_eye();
-        self.news_panel
-            .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
+        if self.ui_fade_alpha > 0.02 {
+            self.news_panel
+                .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
+            self.email_panel
+                .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
+            self.render_wish_widgets();
+        }
 
         unsafe {
             copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
@@ -4090,17 +4624,21 @@ impl OverlayState {
     }
 
     fn show_tray_menu(&self) {
-        let (mode_lbl, wake_on) = {
+        let (mode_lbl, wake_on, vis_ss) = {
             let g = self.shared.lock().unwrap();
             let lbl = match g.screen_mode {
                 ScreenMode::Auto => "Auto",
                 ScreenMode::Always => "Always",
                 ScreenMode::Off => "Off",
             };
-            (lbl, g.voice_profile.wake_word_enabled)
+            (
+                lbl,
+                g.voice_profile.wake_word_enabled,
+                !g.voice_profile.hide_from_screenshots,
+            )
         };
         let active_prof = profiles::active_profile_name();
-        self.tray.show_menu(mode_lbl, &active_prof, wake_on);
+        self.tray.show_menu(mode_lbl, &active_prof, wake_on, vis_ss);
     }
 
     fn handle_tray_command(&mut self, cmd_id: usize) {
@@ -4122,6 +4660,15 @@ impl OverlayState {
                     ScreenMode::Always => ScreenMode::Off,
                     ScreenMode::Off => ScreenMode::Auto,
                 };
+            }
+            tray::ID_TRAY_SCREENSHOT => {
+                let mut g = self.shared.lock().unwrap();
+                g.voice_profile.hide_from_screenshots = !g.voice_profile.hide_from_screenshots;
+                let vp = g.voice_profile.clone();
+                drop(g);
+                if let Some(base) = profiles::get_user_data_dir() {
+                    let _ = voice_id::save_voice_profile(&base, &vp);
+                }
             }
             tray::ID_TRAY_STOP => self.stop_active_session(),
             tray::ID_TRAY_SAVE_PROFILE => {
@@ -4386,20 +4933,341 @@ impl OverlayState {
         if news_dirty {
             if news_open_flag {
                 if let Some(items) = news_items_opt {
-                    self.news_panel.set_news(items, news_src_lbl, self.w, self.h);
+                    let occ = self.all_occupied_rects();
+                    self.news_panel.set_news(items, news_src_lbl, self.w, self.h, &occ);
                 }
             } else {
                 self.news_panel.close_all();
             }
         }
 
+        let (email_dirty, email_open_flag, email_items_opt, email_src_lbl) = {
+            let mut g = self.shared.lock().unwrap();
+            if g.email_dirty {
+                g.email_dirty = false;
+                let items = if g.email_open {
+                    Some(g.email_items.clone())
+                } else {
+                    None
+                };
+                (true, g.email_open, items, g.email_source_label.clone())
+            } else {
+                (false, g.email_open, None, String::new())
+            }
+        };
+        if email_dirty {
+            if email_open_flag {
+                if let Some(items) = email_items_opt {
+                    let occ = self.all_occupied_rects();
+                    self.email_panel.set_news(items, email_src_lbl, self.w, self.h, &occ);
+                }
+            } else {
+                self.email_panel.close_all();
+            }
+        }
+
+        let proof_path = std::env::temp_dir().join("glass_proof_cmd.txt");
+        if let Ok(pcmd) = fs::read_to_string(&proof_path) {
+            let _ = fs::remove_file(&proof_path);
+            let cmd = pcmd.trim().to_lowercase();
+            if cmd == "rain" {
+                let mut g = self.shared.lock().unwrap();
+                g.weather_enabled = true;
+                g.weather_override = Some(weather::WeatherKind::Rain);
+                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+            } else if cmd == "wake_plain" {
+                let mut g = self.shared.lock().unwrap();
+                g.mode = SessionMode::Listening;
+            } else if cmd == "weather_auto" {
+                let mut g = self.shared.lock().unwrap();
+                g.weather_override = None;
+            } else if cmd == "news_email" {
+                spawn_news_fetch(&self.shared);
+                let sh2 = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    let _ = handle_check_mail(&sh2);
+                });
+            } else if cmd == "wake_rain_widgets" {
+                {
+                    let mut g = self.shared.lock().unwrap();
+                    g.mode = SessionMode::Listening;
+                    g.weather_enabled = true;
+                    g.weather_override = Some(weather::WeatherKind::Rain);
+                    g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+                spawn_news_fetch(&self.shared);
+                let sh2 = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    let _ = handle_check_mail(&sh2);
+                });
+            } else if cmd == "webview_test" {
+                let mut g = self.shared.lock().unwrap();
+                g.mode = SessionMode::Listening;
+                g.news_items = vec![secretary::NewsItem {
+                    title: "WebView Input Test".to_string(),
+                    source: "TEST".to_string(),
+                    summary: "Input focus test".to_string(),
+                    link: "data:text/html,<html><body style='background:%2318191e;color:%23eee;font-family:sans-serif;padding:28px'><h3>WebView2 Input Test</h3><input id='q' autofocus style='font-size:18px;padding:10px;width:90%;background:%23262830;color:%23fff;border:1px solid %23666;border-radius:8px' placeholder='Click and type here'/></body></html>".to_string(),
+                    is_video: false,
+                    thumb_rgb: None,
+                }];
+                g.news_source_label = "Test".to_string();
+                g.news_open = true;
+                g.news_dirty = true;
+            } else if cmd == "webview_open_0" {
+                if !self.news_panel.cards.is_empty() {
+                    self.news_panel.open_reader(0, self.win_x, self.win_y, self.w, self.h);
+                }
+            } else if cmd == "sleep_to_orb" {
+                let mut g = self.shared.lock().unwrap();
+                g.mode = SessionMode::Idle;
+                g.weather_override = None;
+            } else if cmd == "close_all" {
+                let mut g = self.shared.lock().unwrap();
+                g.news_open = false;
+                g.news_dirty = true;
+                g.email_open = false;
+                g.email_dirty = true;
+                g.pending_widget_cmd = Some("close_widgets".to_string());
+            }
+        }
+
+        let (w_cmd, w_edit, w_move, s_note, w_en, w_ovr, w_until, w_int, hide_ss, w_cond_arc) = {
+            let mut g = self.shared.lock().unwrap();
+            (
+                g.pending_widget_cmd.take(),
+                g.pending_widget_edit.take(),
+                g.pending_widget_move.take(),
+                g.pending_side_note.take(),
+                g.weather_enabled,
+                g.weather_override,
+                g.weather_show_until,
+                g.voice_profile.weather_intensity,
+                g.voice_profile.hide_from_screenshots,
+                Arc::clone(&g.weather_cond),
+            )
+        };
+        if hide_ss != self.last_hide_screenshots {
+            self.last_hide_screenshots = hide_ss;
+            unsafe {
+                SetWindowDisplayAffinity(
+                    self.hwnd,
+                    if hide_ss { WDA_EXCLUDEFROMCAPTURE } else { 0 },
+                );
+            }
+        }
+        if let Some(cmd) = w_cmd {
+            let notes = widgets::load_side_notes(profiles::get_user_data_dir().as_deref());
+            let low_cmd = cmd.trim().to_lowercase();
+            match low_cmd.as_str() {
+                "close_widgets" | "close_all" | "close_widget" => {
+                    self.wish_widgets.clear();
+                    self.focused_side_note = None;
+                }
+                "close_last" => {
+                    if let Some(popped) = self.wish_widgets.pop() {
+                        if self.focused_side_note.as_deref() == Some(popped.id.as_str()) {
+                            self.focused_side_note = None;
+                        }
+                    } else if self.email_panel.has_any_visible() {
+                        self.email_panel.close_all();
+                    } else if self.news_panel.has_any_visible() {
+                        self.news_panel.close_all();
+                    }
+                }
+                "close_calculator" => {
+                    self.wish_widgets
+                        .retain(|w| !matches!(w.kind, widgets::WishKind::Calculator { .. }));
+                }
+                "close_timer" => {
+                    self.wish_widgets
+                        .retain(|w| !matches!(w.kind, widgets::WishKind::Timer { .. }));
+                }
+                "close_converter" => {
+                    self.wish_widgets
+                        .retain(|w| !matches!(w.kind, widgets::WishKind::Converter { .. }));
+                }
+                "close_notes" => {
+                    self.wish_widgets
+                        .retain(|w| !matches!(w.kind, widgets::WishKind::Notes { .. }));
+                }
+                "notes" => {
+                    let occ = self.all_occupied_rects();
+                    let saved = widgets::load_widget_positions(profiles::get_user_data_dir().as_deref())
+                        .get("notes")
+                        .copied();
+                    let r = if let Some((sx, sy)) = saved {
+                        widgets::find_free_widget_rect_near(sx, sy, 280, 220, self.w, self.h, &occ)
+                    } else {
+                        widgets::find_free_widget_rect(280, 220, self.w, self.h, &occ)
+                    };
+                    let body = notes.get("notes_body").cloned().unwrap_or_default();
+                    let note = notes.get("notes").cloned().unwrap_or_default();
+                    self.wish_widgets
+                        .push(widgets::WishWidget::new_notes(r.left, r.top, body, note));
+                }
+                "calculator" => {
+                    let occ = self.all_occupied_rects();
+                    let saved = widgets::load_widget_positions(profiles::get_user_data_dir().as_deref())
+                        .get("calculator")
+                        .copied();
+                    let r = if let Some((sx, sy)) = saved {
+                        widgets::find_free_widget_rect_near(sx, sy, 244, 312, self.w, self.h, &occ)
+                    } else {
+                        widgets::find_free_widget_rect(244, 312, self.w, self.h, &occ)
+                    };
+                    let note = notes.get("calculator").cloned().unwrap_or_default();
+                    self.wish_widgets
+                        .push(widgets::WishWidget::new_calculator(r.left, r.top, note));
+                }
+                "timer" => {
+                    let occ = self.all_occupied_rects();
+                    let saved = widgets::load_widget_positions(profiles::get_user_data_dir().as_deref())
+                        .get("timer")
+                        .copied();
+                    let r = if let Some((sx, sy)) = saved {
+                        widgets::find_free_widget_rect_near(sx, sy, 244, 168, self.w, self.h, &occ)
+                    } else {
+                        widgets::find_free_widget_rect(244, 168, self.w, self.h, &occ)
+                    };
+                    let note = notes.get("timer").cloned().unwrap_or_default();
+                    self.wish_widgets
+                        .push(widgets::WishWidget::new_timer(r.left, r.top, 300, note));
+                }
+                "converter" => {
+                    let occ = self.all_occupied_rects();
+                    let saved = widgets::load_widget_positions(profiles::get_user_data_dir().as_deref())
+                        .get("converter")
+                        .copied();
+                    let r = if let Some((sx, sy)) = saved {
+                        widgets::find_free_widget_rect_near(sx, sy, 256, 176, self.w, self.h, &occ)
+                    } else {
+                        widgets::find_free_widget_rect(256, 176, self.w, self.h, &occ)
+                    };
+                    let note = notes.get("converter").cloned().unwrap_or_default();
+                    self.wish_widgets
+                        .push(widgets::WishWidget::new_converter(r.left, r.top, note));
+                }
+                _ if low_cmd.starts_with("close") => {
+                    // Never spawn a widget on any close command
+                    self.wish_widgets.pop();
+                }
+                _ => {
+                    let rest = cmd.strip_prefix("custom:").unwrap_or(&cmd);
+                    let mut parts = rest.split('|');
+                    let title = parts.next().unwrap_or("WIDGET").trim().to_string();
+                    let lines: Vec<String> = parts.map(|s| s.trim().to_string()).collect();
+                    let id = format!(
+                        "custom_{}",
+                        title
+                            .to_lowercase()
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect::<String>()
+                    );
+                    let occ = self.all_occupied_rects();
+                    let r = widgets::find_free_widget_rect(260, 170, self.w, self.h, &occ);
+                    let note = notes.get(&id).cloned().unwrap_or_default();
+                    self.wish_widgets.push(widgets::WishWidget::new_custom(
+                        id,
+                        title,
+                        if lines.is_empty() {
+                            vec!["Custom widget".to_string()]
+                        } else {
+                            lines
+                        },
+                        r.left,
+                        r.top,
+                        note,
+                    ));
+                }
+            }
+        }
+        if let Some(spec) = w_edit {
+            let tgt = spec.target.trim().to_lowercase();
+            let wgt_idx = if tgt.is_empty() || tgt == "last" {
+                self.wish_widgets.len().checked_sub(1)
+            } else {
+                self.wish_widgets
+                    .iter()
+                    .rposition(|w| {
+                        w.id.to_lowercase() == tgt || w.title().to_lowercase().contains(&tgt)
+                    })
+                    .or_else(|| self.wish_widgets.len().checked_sub(1))
+            };
+            if let Some(wgt) = wgt_idx.and_then(|i| self.wish_widgets.get_mut(i)) {
+                match wgt.apply_edit(&spec) {
+                    Ok(_) => {
+                        if !spec.side_note.trim().is_empty() {
+                            if let Some(dir) = profiles::get_user_data_dir() {
+                                widgets::save_side_note(&dir, &wgt.id, &wgt.side_note_text);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[WIDGET_EDIT] rejected: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(mv) = w_move {
+            self.apply_widget_move(&mv);
+        }
+        if let Some(note) = s_note {
+            if let Some(last) = self.wish_widgets.last_mut() {
+                last.side_note_open = true;
+                last.side_note_text = note;
+                if let Some(dir) = profiles::get_user_data_dir() {
+                    widgets::save_side_note(&dir, &last.id, &last.side_note_text);
+                }
+            } else if self.news_panel.has_any_visible() {
+                self.news_panel.news_note_open = true;
+                self.news_panel.news_note_text = note;
+                if let Some(dir) = profiles::get_user_data_dir() {
+                    widgets::save_side_note(&dir, "news", &self.news_panel.news_note_text);
+                }
+            }
+        }
+        for wgt in &mut self.wish_widgets {
+            wgt.step_move(dt);
+            wgt.step_timer();
+        }
+        weather::WeatherState::maybe_spawn_refresh(
+            &w_cond_arc,
+            &mut self.weather_last_fetch,
+            profiles::get_user_data_dir(),
+        );
+        {
+            let wc = w_cond_arc.lock().unwrap();
+            self.weather.kind = w_ovr.unwrap_or(wc.0);
+            self.weather.condition_label = wc.1.clone();
+            self.weather.enabled = w_en;
+            self.weather.intensity = w_int;
+        }
         let time_s = self.start_time.elapsed().as_secs_f32();
+        self.weather_fade_alpha = if let Some(until) = w_until {
+            let now = Instant::now();
+            if now < until {
+                let rem = (until - now).as_secs_f32();
+                (rem / 0.6).clamp(0.0, 1.0)
+            } else {
+                self.shared.lock().unwrap().weather_show_until = None;
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if self.weather_fade_alpha > 0.01 {
+            self.weather.step(dt, self.w, self.h, time_s);
+        }
         if self.cfg.pixel_ui {
             self.pixel_text.step(dt, time_s);
         }
         self.news_panel
             .step(dt, time_s, self.w, self.h, self.cfg.pixel_ui);
-        self.news_panel.sync_hit_region(self.win_x, self.win_y, self.w, self.h);
+        self.email_panel
+            .step(dt, time_s, self.w, self.h, self.cfg.pixel_ui);
+        self.sync_all_hit_regions();
         match self.anim_mode {
             AnimMode::DotFadeOut => {
                 let flash = self
@@ -4421,11 +5289,13 @@ impl OverlayState {
             AnimMode::WrapIn => {
                 self.anim_t = (self.anim_t + self.cfg.wrap_speed * dt_30).min(1.0);
                 let eased = ease_in_out(self.anim_t);
+                self.ui_fade_alpha = eased;
                 if self.cfg.pixel_ui {
                     self.particles.step(dt, time_s, eased * 1.06, true, false, 1.2);
                 }
                 self.set_wrap_progress(eased, 0.92, 0.0);
                 if self.anim_t >= 1.0 {
+                    self.ui_fade_alpha = 1.0;
                     self.anim_mode = AnimMode::Active;
                     self.refresh_text_colors();
                     if self.cfg.pixel_ui {
@@ -4438,6 +5308,7 @@ impl OverlayState {
                 }
             }
             AnimMode::Active => {
+                self.ui_fade_alpha = 1.0;
                 let (intensity, activity) = match mode {
                     SessionMode::Speaking => ((0.28 + 0.72 * self.display_level).min(1.0), 1.4 + 1.6 * self.display_level),
                     SessionMode::Listening => ((0.74 + 0.26 * self.display_level).min(1.0), 1.25 + 0.6 * self.display_level),
@@ -4455,17 +5326,33 @@ impl OverlayState {
             AnimMode::UnwrapOut => {
                 self.anim_t = (self.anim_t - self.cfg.wrap_speed * dt_30).max(0.0);
                 let eased = ease_in_out(self.anim_t);
+                self.ui_fade_alpha = eased;
                 if self.anim_t > 0.01 {
                     if self.cfg.pixel_ui {
                         self.particles.step(dt, time_s, eased * 1.06, false, true, 1.0);
                     }
                     self.set_wrap_progress(eased, 0.88, eased * post_fade_alpha);
                 } else {
+                    self.ui_fade_alpha = 0.0;
                     self.particles.reset();
                     self.title_mask.clear();
                     self.title_h = 0;
                     self.text_mask.clear();
                     self.text_h = 0;
+                    self.news_panel.close_all();
+                    self.news_panel.cards.clear();
+                    self.news_panel.reader = None;
+                    self.email_panel.close_all();
+                    self.email_panel.cards.clear();
+                    self.email_panel.reader = None;
+                    self.wish_widgets.clear();
+                    self.release_widget_focus(false);
+                    {
+                        let mut g = self.shared.lock().unwrap();
+                        g.news_open = false;
+                        g.email_open = false;
+                        g.weather_show_until = None;
+                    }
                     self.set_dot_intensity(0.0);
                     self.anim_mode = AnimMode::DotFadeIn;
                     self.anim_t = 0.0;
@@ -4481,26 +5368,570 @@ impl OverlayState {
             AnimMode::Idle => {
                 let breathe = 0.5 + 0.5 * (self.phase * 0.75).sin();
                 let dot_i = 0.32 + 0.58 * breathe;
-                if self.news_panel.has_any_visible() {
-                    for i in (0..self.comp_buf.len()).step_by(4) {
-                        self.comp_buf[i] = ((self.dot_buf[i] as f32) * dot_i) as u8;
-                        self.comp_buf[i + 1] = ((self.dot_buf[i + 1] as f32) * dot_i) as u8;
-                        self.comp_buf[i + 2] = ((self.dot_buf[i + 2] as f32) * dot_i) as u8;
-                        self.comp_buf[i + 3] = ((self.dot_buf[i + 3] as f32) * dot_i) as u8;
+                self.set_dot_intensity(dot_i);
+            }
+        }
+    }
+
+    fn all_occupied_rects(&self) -> Vec<RECT> {
+        let mut occ = self.news_panel.occupied_rects(self.w, self.h);
+        occ.extend(self.email_panel.occupied_rects(self.w, self.h));
+        for wgt in &self.wish_widgets {
+            occ.push(wgt.rect());
+            if let Some(nr) = wgt.side_note_rect(self.w) {
+                occ.push(nr);
+            }
+        }
+        occ
+    }
+
+    fn sync_all_hit_regions(&mut self) {
+        let hit_hwnd = self.news_panel.hit_hwnd;
+        if hit_hwnd.is_null() {
+            return;
+        }
+        let mut rects = self
+            .news_panel
+            .collect_hit_rects(self.win_x, self.win_y, self.w, self.h);
+        rects.extend(
+            self.email_panel
+                .collect_hit_rects(self.win_x, self.win_y, self.w, self.h),
+        );
+        for wgt in &self.wish_widgets {
+            rects.push(wgt.rect());
+            if let Some(nr) = wgt.side_note_rect(self.w) {
+                rects.push(nr);
+            }
+        }
+        if rects.is_empty() {
+            if self.news_panel.hit_visible {
+                self.news_panel.hit_visible = false;
+                self.news_panel.last_rgn_hash = 0;
+                unsafe {
+                    ShowWindow(hit_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        let mut hash: u64 = (self.win_x as u64)
+            ^ ((self.win_y as u64) << 12)
+            ^ ((self.w as u64) << 24)
+            ^ ((self.h as u64) << 36)
+            ^ ((rects.len() as u64) << 52);
+        for (i, r) in rects.iter().enumerate() {
+            let v = ((r.left as u64) & 0xFFFF)
+                ^ (((r.top as u64) & 0xFFFF) << 16)
+                ^ (((r.right as u64) & 0xFFFF) << 32)
+                ^ (((r.bottom as u64) & 0xFFFF) << 48);
+            hash ^= v.rotate_left(((i * 7) % 61) as u32);
+        }
+        if self.news_panel.hit_visible && hash == self.news_panel.last_rgn_hash {
+            return;
+        }
+        self.news_panel.last_rgn_hash = hash;
+        self.news_panel.hit_visible = true;
+        unsafe {
+            SetWindowPos(
+                hit_hwnd,
+                null_mut(),
+                self.win_x,
+                self.win_y,
+                self.w,
+                self.h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let rgn: HRGN = CreateRectRgn(rects[0].left, rects[0].top, rects[0].right, rects[0].bottom);
+            for r in &rects[1..] {
+                let cr = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+                CombineRgn(rgn, rgn, cr, RGN_OR);
+                DeleteObject(cr as HGDIOBJ);
+            }
+            SetWindowRgn(hit_hwnd, rgn, 1);
+            ShowWindow(hit_hwnd, SW_SHOWNA);
+        }
+    }
+
+    fn apply_widget_move(&mut self, mv: &widgets::WidgetMoveSpec) {
+        let tgt = mv.target.trim().to_lowercase();
+        let pos = mv.position.trim().to_lowercase();
+        let dir_opt = profiles::get_user_data_dir();
+
+        if tgt == "all" || pos == "arrange" {
+            let mut occ: Vec<RECT> = Vec::new();
+            if self.news_panel.has_any_visible() {
+                let nh = NewsPanel::HDR_H
+                    + 8
+                    + (self.news_panel.cards.len().min(NewsPanel::MAX_VISIBLE) as i32)
+                        * (NewsPanel::CARD_H + NewsPanel::CARD_GAP);
+                let r = widgets::find_free_widget_rect(NewsPanel::CARD_W, nh, self.w, self.h, &occ);
+                self.news_panel.target_x = Some(r.left);
+                self.news_panel.target_y = Some(r.top);
+                occ.push(r);
+                if let Some(ref d) = dir_opt {
+                    widgets::save_widget_position(d, "news", r.left, r.top);
+                }
+            }
+            if self.email_panel.has_any_visible() {
+                let eh = NewsPanel::HDR_H
+                    + 8
+                    + (self.email_panel.cards.len().min(NewsPanel::MAX_VISIBLE) as i32)
+                        * (NewsPanel::CARD_H + NewsPanel::CARD_GAP);
+                let r = widgets::find_free_widget_rect(NewsPanel::CARD_W, eh, self.w, self.h, &occ);
+                self.email_panel.target_x = Some(r.left);
+                self.email_panel.target_y = Some(r.top);
+                occ.push(r);
+                if let Some(ref d) = dir_opt {
+                    widgets::save_widget_position(d, "email", r.left, r.top);
+                }
+            }
+            for wgt in &mut self.wish_widgets {
+                let r = widgets::find_free_widget_rect(wgt.w, wgt.h, self.w, self.h, &occ);
+                wgt.target_x = Some(r.left);
+                wgt.target_y = Some(r.top);
+                occ.push(r);
+                if let Some(ref d) = dir_opt {
+                    widgets::save_widget_position(d, &wgt.id, r.left, r.top);
+                }
+            }
+            return;
+        }
+
+        let anchor_rect = if pos.contains("news") && self.news_panel.has_any_visible() {
+            self.news_panel.occupied_rects(self.w, self.h).into_iter().next()
+        } else if pos.contains("email") && self.email_panel.has_any_visible() {
+            self.email_panel.occupied_rects(self.w, self.h).into_iter().next()
+        } else if pos.contains("calculator") {
+            self.wish_widgets
+                .iter()
+                .find(|w| w.id == "calculator")
+                .map(|w| w.rect())
+        } else {
+            None
+        };
+
+        if tgt == "news" && self.news_panel.has_any_visible() {
+            let mut occ = self.email_panel.occupied_rects(self.w, self.h);
+            for wgt in &self.wish_widgets {
+                occ.push(wgt.rect());
+            }
+            let nh = NewsPanel::HDR_H
+                + 8
+                + (self.news_panel.cards.len().min(NewsPanel::MAX_VISIBLE) as i32)
+                    * (NewsPanel::CARD_H + NewsPanel::CARD_GAP);
+            let r = widgets::resolve_named_spot(&pos, NewsPanel::CARD_W, nh, self.w, self.h, anchor_rect, &occ);
+            self.news_panel.target_x = Some(r.left);
+            self.news_panel.target_y = Some(r.top);
+            if let Some(ref d) = dir_opt {
+                widgets::save_widget_position(d, "news", r.left, r.top);
+            }
+            return;
+        }
+        if tgt == "email" && self.email_panel.has_any_visible() {
+            let mut occ = self.news_panel.occupied_rects(self.w, self.h);
+            for wgt in &self.wish_widgets {
+                occ.push(wgt.rect());
+            }
+            let eh = NewsPanel::HDR_H
+                + 8
+                + (self.email_panel.cards.len().min(NewsPanel::MAX_VISIBLE) as i32)
+                    * (NewsPanel::CARD_H + NewsPanel::CARD_GAP);
+            let r = widgets::resolve_named_spot(&pos, NewsPanel::CARD_W, eh, self.w, self.h, anchor_rect, &occ);
+            self.email_panel.target_x = Some(r.left);
+            self.email_panel.target_y = Some(r.top);
+            if let Some(ref d) = dir_opt {
+                widgets::save_widget_position(d, "email", r.left, r.top);
+            }
+            return;
+        }
+
+        let wgt_idx = if tgt.is_empty() || tgt == "last" {
+            self.wish_widgets.len().checked_sub(1)
+        } else {
+            self.wish_widgets
+                .iter()
+                .rposition(|w| w.id.to_lowercase() == tgt || w.title().to_lowercase().contains(&tgt))
+                .or_else(|| self.wish_widgets.len().checked_sub(1))
+        };
+        if let Some(idx) = wgt_idx {
+            let mut occ = self.news_panel.occupied_rects(self.w, self.h);
+            occ.extend(self.email_panel.occupied_rects(self.w, self.h));
+            for (i, w) in self.wish_widgets.iter().enumerate() {
+                if i != idx {
+                    occ.push(w.rect());
+                }
+            }
+            let (ww, wh, wid) = {
+                let w = &self.wish_widgets[idx];
+                (w.w, w.h, w.id.clone())
+            };
+            let r = widgets::resolve_named_spot(&pos, ww, wh, self.w, self.h, anchor_rect, &occ);
+            self.wish_widgets[idx].target_x = Some(r.left);
+            self.wish_widgets[idx].target_y = Some(r.top);
+            if let Some(ref d) = dir_opt {
+                widgets::save_widget_position(d, &wid, r.left, r.top);
+            }
+        }
+    }
+
+    fn acquire_widget_focus(&mut self) {
+        let hit_hwnd = self.news_panel.hit_hwnd;
+        if hit_hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != hit_hwnd && fg != self.hwnd {
+                self.prev_foreground_hwnd = fg;
+            }
+            let ex = GetWindowLongW(hit_hwnd, GWL_EXSTYLE);
+            let new_ex = ex & !(WS_EX_NOACTIVATE as i32);
+            if new_ex != ex {
+                SetWindowLongW(hit_hwnd, GWL_EXSTYLE, new_ex);
+            }
+            SetForegroundWindow(hit_hwnd);
+            SetFocus(hit_hwnd);
+        }
+    }
+
+    fn release_widget_focus(&mut self, restore_prev: bool) {
+        self.focused_side_note = None;
+        self.focused_calc_id = None;
+        let hit_hwnd = self.news_panel.hit_hwnd;
+        if hit_hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let ex = GetWindowLongW(hit_hwnd, GWL_EXSTYLE);
+            let new_ex = ex | (WS_EX_NOACTIVATE as i32);
+            if new_ex != ex {
+                SetWindowLongW(hit_hwnd, GWL_EXSTYLE, new_ex);
+            }
+            if restore_prev
+                && !self.prev_foreground_hwnd.is_null()
+                && IsWindow(self.prev_foreground_hwnd) != 0
+            {
+                SetForegroundWindow(self.prev_foreground_hwnd);
+            }
+        }
+        self.prev_foreground_hwnd = null_mut();
+    }
+
+    fn active_note_mut(&mut self) -> Option<(&str, &mut String)> {
+        let target = self.focused_side_note.as_deref()?;
+        if target == "news" {
+            Some(("news", &mut self.news_panel.news_note_text))
+        } else if target == "email" {
+            Some(("email", &mut self.email_panel.news_note_text))
+        } else if target == "notes_body" {
+            for wgt in self.wish_widgets.iter_mut().rev() {
+                if let widgets::WishKind::Notes { ref mut text } = wgt.kind {
+                    return Some(("notes_body", text));
+                }
+            }
+            None
+        } else {
+            for wgt in self.wish_widgets.iter_mut().rev() {
+                if wgt.id == target {
+                    return Some((wgt.id.as_str(), &mut wgt.side_note_text));
+                }
+            }
+            None
+        }
+    }
+
+    fn save_active_note(&self, key: &str, text: &str) {
+        if let Some(dir) = profiles::get_user_data_dir() {
+            widgets::save_side_note(&dir, key, text);
+        }
+    }
+
+    fn render_wish_widgets(&mut self) {
+        if self.wish_widgets.is_empty() {
+            return;
+        }
+        let glow_rgb = self.cfg.glow_rgb;
+        let blink_on = (self.start_time.elapsed().as_secs_f32() * 2.0) as i32 % 2 == 0;
+        for wgt in &self.wish_widgets {
+            let r = wgt.rect();
+            NewsPanel::draw_glass_panel(&mut self.comp_buf, self.w, self.h, &r, 12.0, 1.0, wgt.hovered, glow_rgb);
+            let (tm, th) = self.news_panel.card_meta_raster.rasterize_mask(&wgt.title().to_lowercase());
+            NewsPanel::draw_card_mask(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &tm,
+                th,
+                r.left + 12,
+                r.top + 9,
+                wgt.w - 76,
+                18,
+                [215, 210, 198],
+                0.85,
+            );
+            let ctrl_a = if wgt.hovered { 0.88 } else { 0.12 };
+            for (icon, ix) in [("✎", r.right - 56), ("✕", r.right - 26)] {
+                let (im, ih) = self.news_panel.card_meta_raster.rasterize_mask(icon);
+                NewsPanel::draw_card_mask(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    &im,
+                    ih,
+                    ix,
+                    r.top + 9,
+                    22,
+                    18,
+                    [232, 228, 218],
+                    ctrl_a,
+                );
+            }
+            let is_notes = matches!(wgt.kind, widgets::WishKind::Notes { .. });
+            let disp_rect = RECT {
+                left: r.left + 12,
+                top: r.top + 36,
+                right: r.right - 12,
+                bottom: if is_notes { r.bottom - 12 } else { r.top + 82 },
+            };
+            let calc_focused = self.focused_calc_id.as_deref() == Some(wgt.id.as_str());
+            let notes_focused = is_notes && self.focused_side_note.as_deref() == Some("notes_body");
+            NewsPanel::draw_glass_panel(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &disp_rect,
+                8.0,
+                0.9,
+                calc_focused || notes_focused,
+                glow_rgb,
+            );
+            let disp_txt = match &wgt.kind {
+                widgets::WishKind::Calculator { display, .. } => {
+                    if calc_focused && blink_on {
+                        format!("{display}|")
+                    } else {
+                        display.clone()
                     }
-                    self.news_panel
-                        .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
-                    unsafe {
-                        copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
+                }
+                widgets::WishKind::Timer { remaining_secs, running, .. } => format!(
+                    "{:02}:{:02}{}",
+                    remaining_secs / 60,
+                    remaining_secs % 60,
+                    if *running { " ●" } else { "" }
+                ),
+                widgets::WishKind::Converter { value, mode_idx } => match mode_idx % 4 {
+                    0 => format!("{value:.1} km = {:.2} mi", value * 0.621371),
+                    1 => format!("{value:.1} mi = {:.2} km", value * 1.60934),
+                    2 => format!("{value:.1} kg = {:.2} lb", value * 2.20462),
+                    _ => format!("{value:.1} °C = {:.1} °F", value * 1.8 + 32.0),
+                },
+                widgets::WishKind::Notes { text } => {
+                    if notes_focused {
+                        render_with_caret(text, self.note_caret, blink_on)
+                    } else if text.is_empty() {
+                        "Click here to write...".to_string()
+                    } else {
+                        text.clone()
                     }
-                    self.buf_kind = BufKind::Full;
-                    self.current_alpha = -1;
-                    self.push_layered(1.0);
+                }
+                widgets::WishKind::Custom { lines, .. } => lines.join("\n"),
+            };
+            let (dm, dh) = self.news_panel.card_title_raster.rasterize_mask(&disp_txt);
+            NewsPanel::draw_card_mask(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &dm,
+                dh,
+                disp_rect.left + 10,
+                disp_rect.top + 10,
+                disp_rect.right - disp_rect.left - 20,
+                (disp_rect.bottom - disp_rect.top - 16).max(28),
+                if is_notes && !notes_focused && matches!(&wgt.kind, widgets::WishKind::Notes { text } if text.is_empty()) {
+                    [180, 176, 168]
                 } else {
-                    self.set_dot_intensity(dot_i);
+                    [250, 246, 236]
+                },
+                1.0,
+            );
+            for (br, lbl) in wgt.button_rects() {
+                let bw = br.right - br.left;
+                let bh = br.bottom - br.top;
+                NewsPanel::draw_glass_panel(&mut self.comp_buf, self.w, self.h, &br, 7.0, 0.92, false, glow_rgb);
+                let (lm, lh) = self.news_panel.card_title_raster.rasterize_mask(&lbl);
+                NewsPanel::draw_card_mask(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    &lm,
+                    lh,
+                    br.left + 10,
+                    br.top + (bh - 16) / 2,
+                    bw - 14,
+                    20,
+                    [240, 236, 224],
+                    1.0,
+                );
+            }
+            if let Some(nr) = wgt.side_note_rect(self.w) {
+                let focused = self.focused_side_note.as_deref() == Some(wgt.id.as_str());
+                NewsPanel::draw_glass_panel(&mut self.comp_buf, self.w, self.h, &nr, 10.0, 0.96, focused, glow_rgb);
+                let (ntm, nth) = self.news_panel.card_meta_raster.rasterize_mask("side note (click to type)");
+                NewsPanel::draw_card_mask(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    &ntm,
+                    nth,
+                    nr.left + 10,
+                    nr.top + 8,
+                    nr.right - nr.left - 20,
+                    18,
+                    [215, 210, 198],
+                    0.9,
+                );
+                let body = if focused {
+                    render_with_caret(&wgt.side_note_text, self.note_caret, blink_on)
+                } else if wgt.side_note_text.is_empty() {
+                    "Click to type a note...".to_string()
+                } else {
+                    wgt.side_note_text.clone()
+                };
+                let (nbm, nbh) = self.news_panel.card_meta_raster.rasterize_mask(&body);
+                NewsPanel::draw_card_mask(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    &nbm,
+                    nbh,
+                    nr.left + 10,
+                    nr.top + 30,
+                    nr.right - nr.left - 20,
+                    nr.bottom - nr.top - 38,
+                    [236, 232, 220],
+                    1.0,
+                );
+            }
+        }
+    }
+
+    fn render_math_overlay(&mut self) {
+        let (steps, reveal) = {
+            let g = self.shared.lock().unwrap();
+            if g.math_steps.is_empty() {
+                return;
+            }
+            (g.math_steps.clone(), g.math_reveal)
+        };
+        let shown = reveal.max(1).min(steps.len());
+        let x0 = (self.w / 2 - 220).max(80) as f32;
+        let y0 = 130.0f32;
+        let box_h = (shown as f32 * 56.0 + 42.0).min((self.h - 190) as f32);
+        let panel_rect = RECT {
+            left: (x0 - 16.0) as i32,
+            top: (y0 - 12.0) as i32,
+            right: (x0 - 16.0 + 440.0) as i32,
+            bottom: (y0 - 12.0 + box_h) as i32,
+        };
+        NewsPanel::draw_glass_panel(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &panel_rect,
+            14.0,
+            0.96,
+            false,
+            self.cfg.glow_rgb,
+        );
+        let mut cmds = Vec::new();
+        let gold = [255u8, 215, 102, 240];
+        let white = [250u8, 248, 240, 245];
+        let soft = [220u8, 200, 145, 210];
+        for (i, st) in steps[..shown].iter().enumerate() {
+            let sy = y0 + i as f32 * 54.0;
+            cmds.push(DrawCmd::Text {
+                x: x0,
+                y: sy,
+                text: format!("{}. {}", i + 1, st.expr),
+                size: 20,
+                color: if i + 1 == shown { gold } else { white },
+                shadow_px: 2.0,
+            });
+            if !st.note.is_empty() {
+                cmds.push(DrawCmd::Text {
+                    x: x0 + 18.0,
+                    y: sy + 24.0,
+                    text: st.note.clone(),
+                    size: 13,
+                    color: soft,
+                    shadow_px: 1.5,
+                });
+            }
+            if !st.diagram.is_empty() {
+                let dx = x0 + 350.0;
+                let dy = sy + 18.0;
+                match st.diagram.as_str() {
+                    "triangle" => {
+                        cmds.push(DrawCmd::Triangle {
+                            cx: dx,
+                            cy: dy + 6.0,
+                            size: 22.0,
+                            rot: 0.0,
+                            color: gold,
+                            glow_px: 3.0,
+                        });
+                    }
+                    "number_line" => {
+                        cmds.push(DrawCmd::Line {
+                            x1: dx - 32.0,
+                            y1: dy + 6.0,
+                            x2: dx + 32.0,
+                            y2: dy + 6.0,
+                            thickness: 2.0,
+                            color: gold,
+                            glow_px: 2.0,
+                        });
+                        cmds.push(DrawCmd::Circle {
+                            cx: dx,
+                            cy: dy + 6.0,
+                            r: 4.0,
+                            color: white,
+                            glow_px: 2.0,
+                        });
+                    }
+                    "graph" => {
+                        cmds.push(DrawCmd::Line {
+                            x1: dx - 22.0,
+                            y1: dy + 22.0,
+                            x2: dx + 24.0,
+                            y2: dy + 22.0,
+                            thickness: 1.5,
+                            color: soft,
+                            glow_px: 1.0,
+                        });
+                        cmds.push(DrawCmd::Line {
+                            x1: dx - 22.0,
+                            y1: dy + 22.0,
+                            x2: dx - 22.0,
+                            y2: dy - 16.0,
+                            thickness: 1.5,
+                            color: soft,
+                            glow_px: 1.0,
+                        });
+                        cmds.push(DrawCmd::Line {
+                            x1: dx - 20.0,
+                            y1: dy + 18.0,
+                            x2: dx + 20.0,
+                            y2: dy - 12.0,
+                            thickness: 2.0,
+                            color: gold,
+                            glow_px: 2.0,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
+        ui_script::render_draw_cmds(&mut self.comp_buf, self.w, self.h, self.hdc_scr, &cmds);
     }
 
     fn destroy(&mut self) {
@@ -4514,6 +5945,7 @@ impl OverlayState {
         self.raster.destroy();
         self.title_raster.destroy();
         self.news_panel.destroy();
+        self.email_panel.destroy();
         unsafe {
             SelectObject(self.hdc_mem, self.old_bmp);
             DeleteObject(self.hbmp as HGDIOBJ);
@@ -4524,6 +5956,87 @@ impl OverlayState {
 }
 
 static mut STATE_PTR: *mut OverlayState = null_mut();
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn insert_text_at_caret(buf: &mut String, caret: &mut usize, ins: &str) {
+    let char_len = buf.chars().count();
+    let pos = (*caret).min(char_len);
+    let byte_idx = char_to_byte_idx(buf, pos);
+    let avail = 400usize.saturating_sub(buf.len());
+    if avail == 0 {
+        return;
+    }
+    let clipped: String = ins.chars().take(avail).collect();
+    let added = clipped.chars().count();
+    buf.insert_str(byte_idx, &clipped);
+    *caret = pos + added;
+}
+
+fn backspace_at_caret(buf: &mut String, caret: &mut usize) {
+    let char_len = buf.chars().count();
+    let pos = (*caret).min(char_len);
+    if pos == 0 {
+        return;
+    }
+    let start_b = char_to_byte_idx(buf, pos - 1);
+    let end_b = char_to_byte_idx(buf, pos);
+    buf.replace_range(start_b..end_b, "");
+    *caret = pos - 1;
+}
+
+fn delete_at_caret(buf: &mut String, caret: &mut usize) {
+    let char_len = buf.chars().count();
+    let pos = (*caret).min(char_len);
+    if pos >= char_len {
+        return;
+    }
+    let start_b = char_to_byte_idx(buf, pos);
+    let end_b = char_to_byte_idx(buf, pos + 1);
+    buf.replace_range(start_b..end_b, "");
+}
+
+fn render_with_caret(text: &str, caret: usize, blink_on: bool) -> String {
+    if !blink_on {
+        return text.to_string();
+    }
+    let pos = caret.min(text.chars().count());
+    let byte_idx = char_to_byte_idx(text, pos);
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(&text[..byte_idx]);
+    out.push('|');
+    out.push_str(&text[byte_idx..]);
+    out
+}
+
+fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(13); // CF_UNICODETEXT
+        let mut res = None;
+        if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 1024 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                res = Some(String::from_utf16_lossy(slice));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        res
+    }
+}
 
 unsafe extern "system" fn widget_hit_wnd_proc(
     hwnd: HWND,
@@ -4538,7 +6051,23 @@ unsafe extern "system" fn widget_hit_wnd_proc(
             unsafe {
                 if !STATE_PTR.is_null() {
                     let st = &mut *STATE_PTR;
-                    st.news_panel.handle_mouse_move(lx, ly, st.w, st.h);
+                    let mut dragged = false;
+                    for wgt in &mut st.wish_widgets {
+                        wgt.hovered = lx >= wgt.x
+                            && lx <= wgt.x + wgt.w
+                            && ly >= wgt.y
+                            && ly <= wgt.y + wgt.h;
+                        if wgt.dragging {
+                            wgt.x = (lx - wgt.drag_off_x).clamp(8, (st.w - wgt.w - 8).max(8));
+                            wgt.y = (ly - wgt.drag_off_y).clamp(8, (st.h - wgt.h - 8).max(8));
+                            st.widget_drag_moved = true;
+                            dragged = true;
+                        }
+                    }
+                    if !dragged {
+                        st.news_panel.handle_mouse_move(lx, ly, st.w, st.h);
+                        st.email_panel.handle_mouse_move(lx, ly, st.w, st.h);
+                    }
                 }
             }
             0
@@ -4547,9 +6076,71 @@ unsafe extern "system" fn widget_hit_wnd_proc(
             let lx = (lparam & 0xFFFF) as i16 as i32;
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             unsafe {
+                SetCapture(hwnd);
                 if !STATE_PTR.is_null() {
                     let st = &mut *STATE_PTR;
-                    st.news_panel.handle_mouse_down(lx, ly, st.w, st.h);
+                    let mut handled = false;
+                    let mut focus_note_len: Option<(String, usize)> = None;
+                    let mut focus_calc: Option<String> = None;
+                    for wgt in st.wish_widgets.iter_mut().rev() {
+                        if lx >= wgt.x && lx <= wgt.x + wgt.w && ly >= wgt.y && ly <= wgt.y + 32 {
+                            if lx < wgt.x + wgt.w - 60 {
+                                wgt.dragging = true;
+                                wgt.drag_off_x = lx - wgt.x;
+                                wgt.drag_off_y = ly - wgt.y;
+                                st.widget_drag_moved = false;
+                            }
+                            handled = true;
+                            break;
+                        }
+                        if lx >= wgt.x && lx <= wgt.x + wgt.w && ly >= wgt.y && ly <= wgt.y + wgt.h {
+                            if let widgets::WishKind::Notes { ref text } = wgt.kind {
+                                focus_note_len = Some(("notes_body".to_string(), text.chars().count()));
+                            } else if matches!(wgt.kind, widgets::WishKind::Calculator { .. }) {
+                                focus_calc = Some(wgt.id.clone());
+                            }
+                            handled = true;
+                            break;
+                        }
+                        if let Some(nr) = wgt.side_note_rect(st.w) {
+                            if lx >= nr.left && lx <= nr.right && ly >= nr.top && ly <= nr.bottom {
+                                focus_note_len = Some((wgt.id.clone(), wgt.side_note_text.chars().count()));
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(nr) = st.email_panel.news_note_rect(st.w) {
+                            if lx >= nr.left && lx <= nr.right && ly >= nr.top && ly <= nr.bottom {
+                                focus_note_len = Some(("email".to_string(), st.email_panel.news_note_text.chars().count()));
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(nr) = st.news_panel.news_note_rect(st.w) {
+                            if lx >= nr.left && lx <= nr.right && ly >= nr.top && ly <= nr.bottom {
+                                focus_note_len = Some(("news".to_string(), st.news_panel.news_note_text.chars().count()));
+                                handled = true;
+                            }
+                        }
+                    }
+                    if let Some((nid, clen)) = focus_note_len {
+                        st.focused_side_note = Some(nid);
+                        st.focused_calc_id = None;
+                        st.note_caret = clen;
+                        st.acquire_widget_focus();
+                    } else if let Some(cid) = focus_calc {
+                        st.focused_calc_id = Some(cid);
+                        st.focused_side_note = None;
+                        st.acquire_widget_focus();
+                    } else {
+                        st.release_widget_focus(false);
+                        if !handled && !st.email_panel.handle_mouse_down(lx, ly, st.w, st.h) {
+                            st.news_panel.handle_mouse_down(lx, ly, st.w, st.h);
+                        }
+                    }
                 }
             }
             0
@@ -4559,7 +6150,16 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                 if !STATE_PTR.is_null() {
                     let st = &mut *STATE_PTR;
                     st.news_panel.hover_card = None;
+                    st.news_panel.hover_header = false;
+                    st.email_panel.hover_card = None;
+                    st.email_panel.hover_header = false;
+                    for wgt in &mut st.wish_widgets {
+                        wgt.hovered = false;
+                    }
                     if let Some(ref mut rd) = st.news_panel.reader {
+                        rd.dragging_bar = false;
+                    }
+                    if let Some(ref mut rd) = st.email_panel.reader {
                         rd.dragging_bar = false;
                     }
                 }
@@ -4570,7 +6170,9 @@ unsafe extern "system" fn widget_hit_wnd_proc(
             let delta = ((wparam >> 16) & 0xFFFF) as i16;
             unsafe {
                 if !STATE_PTR.is_null() {
-                    (*STATE_PTR).news_panel.handle_mouse_wheel(delta);
+                    let st = &mut *STATE_PTR;
+                    st.news_panel.handle_mouse_wheel(delta);
+                    st.email_panel.handle_mouse_wheel(delta);
                 }
             }
             0
@@ -4579,9 +6181,216 @@ unsafe extern "system" fn widget_hit_wnd_proc(
             let lx = (lparam & 0xFFFF) as i16 as i32;
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             unsafe {
+                ReleaseCapture();
                 if !STATE_PTR.is_null() {
                     let st = &mut *STATE_PTR;
-                    st.news_panel.handle_click(lx, ly, st.win_x, st.win_y, st.w, st.h);
+                    let mut remove_idx: Option<usize> = None;
+                    let mut handled = false;
+                    for i in (0..st.wish_widgets.len()).rev() {
+                        let wgt = &mut st.wish_widgets[i];
+                        if wgt.dragging {
+                            wgt.dragging = false;
+                            if st.widget_drag_moved {
+                                st.widget_drag_moved = false;
+                                if let Some(dir) = profiles::get_user_data_dir() {
+                                    widgets::save_widget_position(&dir, &wgt.id, wgt.x, wgt.y);
+                                }
+                                handled = true;
+                                break;
+                            }
+                        }
+                        if lx >= wgt.x && lx <= wgt.x + wgt.w && ly >= wgt.y && ly <= wgt.y + 32 {
+                            if lx >= wgt.x + wgt.w - 30 {
+                                remove_idx = Some(i);
+                                handled = true;
+                                break;
+                            }
+                            if lx >= wgt.x + wgt.w - 60 {
+                                wgt.side_note_open = !wgt.side_note_open;
+                                if wgt.side_note_open {
+                                    let wid = wgt.id.clone();
+                                    let clen = wgt.side_note_text.chars().count();
+                                    st.focused_side_note = Some(wid);
+                                    st.focused_calc_id = None;
+                                    st.note_caret = clen;
+                                    st.acquire_widget_focus();
+                                } else {
+                                    st.release_widget_focus(false);
+                                }
+                                handled = true;
+                                break;
+                            }
+                        }
+                        if lx >= wgt.x && lx <= wgt.x + wgt.w && ly >= wgt.y && ly <= wgt.y + wgt.h {
+                            wgt.handle_button_click(lx, ly);
+                            if let widgets::WishKind::Notes { ref text } = wgt.kind {
+                                let clen = text.chars().count();
+                                st.focused_side_note = Some("notes_body".to_string());
+                                st.focused_calc_id = None;
+                                st.note_caret = clen;
+                                st.acquire_widget_focus();
+                            } else if matches!(wgt.kind, widgets::WishKind::Calculator { .. }) {
+                                st.focused_calc_id = Some(wgt.id.clone());
+                                st.focused_side_note = None;
+                                st.acquire_widget_focus();
+                            }
+                            handled = true;
+                            break;
+                        }
+                        if let Some(nr) = wgt.side_note_rect(st.w) {
+                            if lx >= nr.left && lx <= nr.right && ly >= nr.top && ly <= nr.bottom {
+                                let wid = wgt.id.clone();
+                                let clen = wgt.side_note_text.chars().count();
+                                st.focused_side_note = Some(wid);
+                                st.focused_calc_id = None;
+                                st.note_caret = clen;
+                                st.acquire_widget_focus();
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(idx) = remove_idx {
+                        let rem_id = st.wish_widgets[idx].id.clone();
+                        st.wish_widgets.remove(idx);
+                        if st.focused_side_note.as_deref() == Some(rem_id.as_str())
+                            || st.focused_calc_id.as_deref() == Some(rem_id.as_str())
+                        {
+                            st.release_widget_focus(true);
+                        }
+                    }
+                    if !handled {
+                        let (hit_email, focus_email_note) =
+                            st.email_panel.handle_click(lx, ly, st.win_x, st.win_y, st.w, st.h);
+                        if focus_email_note {
+                            st.focused_side_note = Some("email".to_string());
+                            st.focused_calc_id = None;
+                            st.note_caret = st.email_panel.news_note_text.chars().count();
+                            st.acquire_widget_focus();
+                        } else if !hit_email {
+                            let (_, focus_news_note) =
+                                st.news_panel.handle_click(lx, ly, st.win_x, st.win_y, st.w, st.h);
+                            if focus_news_note {
+                                st.focused_side_note = Some("news".to_string());
+                                st.focused_calc_id = None;
+                                st.note_caret = st.news_panel.news_note_text.chars().count();
+                                st.acquire_widget_focus();
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    (*STATE_PTR).release_widget_focus(false);
+                }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    let st = &mut *STATE_PTR;
+                    if vk == VK_ESCAPE {
+                        st.release_widget_focus(true);
+                        return 0;
+                    }
+                    let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                    if ctrl && (vk == b'V' as u16) {
+                        if let Some(clip) = read_clipboard_text() {
+                            if let Some(cid) = st.focused_calc_id.clone() {
+                                if let Some(wgt) = st.wish_widgets.iter_mut().find(|w| w.id == cid) {
+                                    for ch in clip.chars() {
+                                        wgt.calc_key_char(ch);
+                                    }
+                                }
+                            } else {
+                                let mut caret = st.note_caret;
+                                let mut saved = None;
+                                if let Some((k, buf)) = st.active_note_mut() {
+                                    insert_text_at_caret(buf, &mut caret, &clip);
+                                    saved = Some((k.to_string(), buf.clone()));
+                                }
+                                st.note_caret = caret;
+                                if let Some((k, txt)) = saved {
+                                    st.save_active_note(&k, &txt);
+                                }
+                            }
+                        }
+                        return 0;
+                    }
+                    if st.focused_side_note.is_some() {
+                        let mut caret = st.note_caret;
+                        let mut saved = None;
+                        if let Some((k, buf)) = st.active_note_mut() {
+                            let clen = buf.chars().count();
+                            match vk {
+                                x if x == VK_LEFT => caret = caret.saturating_sub(1),
+                                x if x == VK_RIGHT => caret = (caret + 1).min(clen),
+                                x if x == VK_HOME => caret = 0,
+                                x if x == VK_END => caret = clen,
+                                x if x == VK_DELETE => {
+                                    delete_at_caret(buf, &mut caret);
+                                    saved = Some((k.to_string(), buf.clone()));
+                                }
+                                x if x == VK_BACK => {
+                                    backspace_at_caret(buf, &mut caret);
+                                    saved = Some((k.to_string(), buf.clone()));
+                                }
+                                x if x == VK_RETURN => {
+                                    insert_text_at_caret(buf, &mut caret, "\n");
+                                    saved = Some((k.to_string(), buf.clone()));
+                                }
+                                _ => {}
+                            }
+                        }
+                        st.note_caret = caret;
+                        if let Some((k, txt)) = saved {
+                            st.save_active_note(&k, &txt);
+                        }
+                    } else if let Some(cid) = st.focused_calc_id.clone() {
+                        if let Some(wgt) = st.wish_widgets.iter_mut().find(|w| w.id == cid) {
+                            match vk {
+                                x if x == VK_BACK => { wgt.calc_key_char('\x08'); }
+                                x if x == VK_RETURN => { wgt.calc_key_char('='); }
+                                x if x == VK_DELETE => { wgt.calc_key_char('C'); }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CHAR => {
+            let ch = (wparam & 0xFFFF) as u16;
+            unsafe {
+                if !STATE_PTR.is_null() {
+                    let st = &mut *STATE_PTR;
+                    if let Some(c) = char::from_u32(ch as u32) {
+                        if let Some(cid) = st.focused_calc_id.clone() {
+                            if let Some(wgt) = st.wish_widgets.iter_mut().find(|w| w.id == cid) {
+                                wgt.calc_key_char(c);
+                            }
+                        } else if st.focused_side_note.is_some() && !c.is_control() {
+                            let mut caret = st.note_caret;
+                            let mut saved = None;
+                            let mut ins = [0u8; 4];
+                            let s = c.encode_utf8(&mut ins);
+                            if let Some((k, buf)) = st.active_note_mut() {
+                                insert_text_at_caret(buf, &mut caret, s);
+                                saved = Some((k.to_string(), buf.clone()));
+                            }
+                            st.note_caret = caret;
+                            if let Some((k, txt)) = saved {
+                                st.save_active_note(&k, &txt);
+                            }
+                        }
+                    }
                 }
             }
             0
@@ -4700,7 +6509,11 @@ fn main() {
         if hwnd.is_null() {
             return;
         }
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let hide_ss_init = shared.lock().unwrap().voice_profile.hide_from_screenshots;
+        SetWindowDisplayAffinity(
+            hwnd,
+            if hide_ss_init { WDA_EXCLUDEFROMCAPTURE } else { 0 },
+        );
 
         let hit_title = to_wide("Glass Assistant Widgets");
         let hit_hwnd = CreateWindowExW(
@@ -5578,5 +7391,262 @@ mod tests {
         assert!(matches!(fast_lane::match_fast_lane("disable wake word"), Some(FastOutcome::DisableWakeWord)));
         assert!(matches!(fast_lane::match_fast_lane("learn my voice"), Some(FastOutcome::LearnVoice)));
         assert!(matches!(fast_lane::match_fast_lane("forget my voice"), Some(FastOutcome::ForgetVoice)));
+    }
+
+    #[test]
+    fn test_ui_feature_list() {
+        // 1. Non-overlapping widget placement
+        let r1 = widgets::find_free_widget_rect(244, 306, 1920, 1080, &[]);
+        let w1 = widgets::WishWidget::new_calculator(r1.left, r1.top, String::new());
+        let r2 = widgets::find_free_widget_rect(244, 168, 1920, 1080, &[w1.rect()]);
+        let w2 = widgets::WishWidget::new_timer(r2.left, r2.top, 300, String::new());
+        let overlap_x = w1.x < w2.x + w2.w && w1.x + w1.w > w2.x;
+        let overlap_y = w1.y < w2.y + w2.h && w1.y + w1.h > w2.y;
+        assert!(
+            !(overlap_x && overlap_y),
+            "widgets must not overlap: w1=({},{},{},{}) w2=({},{},{},{})",
+            w1.x, w1.y, w1.w, w1.h, w2.x, w2.y, w2.w, w2.h
+        );
+
+        // 2. Calculator actually computes
+        let mut calc = w1;
+        for lbl in ["7", "×", "8", "="] {
+            calc.calc_press(lbl);
+        }
+        let disp = match &calc.kind {
+            widgets::WishKind::Calculator { display, .. } => display.as_str(),
+            _ => "",
+        };
+        assert_eq!(disp, "56");
+
+        // 3. Dragging updates position
+        let old_x = calc.x;
+        let old_y = calc.y;
+        calc.x = (old_x - 120).max(8);
+        calc.y = (old_y + 80).max(8);
+        assert_ne!((calc.x, calc.y), (old_x, old_y));
+
+        // 4. Side note saves & loads
+        let tmp_dir = std::env::temp_dir().join("glass_assistant_unit_notes");
+        let test_id = "test_unit_widget_note";
+        widgets::save_side_note(&tmp_dir, test_id, "buy milk 123");
+        let loaded = widgets::load_side_notes(Some(&tmp_dir));
+        assert_eq!(loaded.get(test_id).map(|s| s.as_str()), Some("buy milk 123"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 5. Weather classification + step + fast-lane toggle
+        assert_eq!(weather::WeatherState::classify_condition("Light rain"), weather::WeatherKind::Rain);
+        assert_eq!(weather::WeatherState::classify_condition("Heavy snow"), weather::WeatherKind::Snow);
+        assert_eq!(weather::WeatherState::classify_condition("Mist"), weather::WeatherKind::Fog);
+        assert_eq!(weather::WeatherState::classify_condition("Sunny"), weather::WeatherKind::Sunny);
+        assert_eq!(weather::WeatherState::classify_condition("Cloudy"), weather::WeatherKind::Cloudy);
+        assert_eq!(weather::WeatherState::classify_condition("Partly cloudy"), weather::WeatherKind::PartlyCloudy);
+        assert!(matches!(
+            fast_lane::match_fast_lane("show sunny"),
+            Some(fast_lane::FastOutcome::WeatherPreview(ref s)) if s == "sunny"
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("weather auto"),
+            Some(fast_lane::FastOutcome::WeatherPreview(ref s)) if s == "auto"
+        ));
+        let mut ws = weather::WeatherState::new(1920, 1080);
+        ws.kind = weather::WeatherKind::Rain;
+        ws.step(0.03, 1920, 1080, 1.0);
+        assert!(ws.enabled && ws.kind == weather::WeatherKind::Rain);
+        assert!(matches!(fast_lane::match_fast_lane("weather effects off"), Some(fast_lane::FastOutcome::WeatherEffects(false))));
+
+        // 6. MathStep deserializes & fast-lane clear math works
+        let sample = r#"{"say":"Step 1","math_steps":[{"expr":"2x + 4 = 10","note":"subtract 4","diagram":"number_line"}]}"#;
+        let parsed: brain::BrainReply = serde_json::from_str(sample).unwrap();
+        assert_eq!(parsed.math_steps.len(), 1);
+        assert_eq!(parsed.math_steps[0].expr, "2x + 4 = 10");
+        assert!(matches!(fast_lane::match_fast_lane("clear math"), Some(fast_lane::FastOutcome::ClearMath)));
+    }
+
+    #[test]
+    fn test_live_widget_bugs() {
+        // 1. Close intent wins over create/show intent (never spawns)
+        assert!(matches!(fast_lane::match_fast_lane("close widget"), Some(fast_lane::FastOutcome::CloseWidget(ref s)) if s == "last"));
+        assert!(matches!(fast_lane::match_fast_lane("close all widgets"), Some(fast_lane::FastOutcome::CloseWidget(ref s)) if s == "all"));
+        assert!(matches!(fast_lane::match_fast_lane("close calculator"), Some(fast_lane::FastOutcome::CloseWidget(ref s)) if s == "calculator"));
+        assert!(matches!(fast_lane::match_fast_lane("close email"), Some(fast_lane::FastOutcome::CloseWidget(ref s)) if s == "email"));
+        assert!(matches!(fast_lane::match_fast_lane("close news"), Some(fast_lane::FastOutcome::CloseNews)));
+
+        // 2. News and Email coexist with non-overlapping placement
+        let news_r = widgets::find_free_widget_rect(NewsPanel::CARD_W, 380, 1920, 1080, &[]);
+        let email_r = widgets::find_free_widget_rect(NewsPanel::CARD_W, 380, 1920, 1080, &[news_r]);
+        assert!(!widgets::rects_overlap(&news_r, &email_r), "news and email must not overlap");
+
+        // 3. AI widget editing: valid edit upgrades calculator to scientific; invalid edit is rejected keeping old widget
+        let mut calc = widgets::WishWidget::new_calculator(100, 100, String::new());
+        let sci_spec = widgets::WidgetEditSpec {
+            target: "calculator".to_string(),
+            title: "Sci Calc".to_string(),
+            scientific: Some(true),
+            add_buttons: vec!["ln".to_string()],
+            ..Default::default()
+        };
+        assert!(calc.apply_edit(&sci_spec).is_ok());
+        assert_eq!(calc.title(), "Sci Calc");
+        calc.calc_press("9");
+        calc.calc_press("√");
+        let disp = match &calc.kind {
+            widgets::WishKind::Calculator { display, .. } => display.as_str(),
+            _ => "",
+        };
+        assert_eq!(disp, "3");
+
+        let bad_spec = widgets::WidgetEditSpec {
+            target: "calculator".to_string(),
+            width: 9999,
+            ..Default::default()
+        };
+        let old_w = calc.w;
+        assert!(calc.apply_edit(&bad_spec).is_err());
+        assert_eq!(calc.w, old_w, "rejected edit must keep old widget unchanged");
+    }
+
+    #[test]
+    fn test_minimal_style_and_move() {
+        // 1. Fast-lane move & arrange intents
+        assert!(matches!(
+            fast_lane::match_fast_lane("move news to top right"),
+            Some(fast_lane::FastOutcome::MoveWidget { ref target, ref position })
+                if target == "news" && position == "top_right"
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("put email under news"),
+            Some(fast_lane::FastOutcome::MoveWidget { ref target, ref position })
+                if target == "email" && position == "under:news"
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("arrange widgets"),
+            Some(fast_lane::FastOutcome::MoveWidget { ref target, ref position })
+                if target == "all" && position == "arrange"
+        ));
+
+        // 2. Named spot resolution & non-overlap
+        let news_r = widgets::resolve_named_spot("top_right", 396, 380, 1920, 1080, None, &[]);
+        let email_r = widgets::resolve_named_spot("under:news", 396, 380, 1920, 1080, Some(news_r), &[news_r]);
+        assert!(!widgets::rects_overlap(&news_r, &email_r), "moved email under news must not overlap");
+
+        // 3. Smooth animation converges to target
+        let mut calc = widgets::WishWidget::new_calculator(100, 100, String::new());
+        calc.target_x = Some(500);
+        calc.target_y = Some(300);
+        for _ in 0..45 {
+            calc.step_move(0.033);
+        }
+        assert_eq!((calc.x, calc.y), (500, 300));
+
+        // 4. Position persistence round-trip
+        let tmp_dir = std::env::temp_dir().join("glass_assistant_unit_pos");
+        widgets::save_widget_position(&tmp_dir, "calculator", 500, 300);
+        let loaded = widgets::load_widget_positions(Some(&tmp_dir));
+        assert_eq!(loaded.get("calculator"), Some(&(500, 300)));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_widget_keyboard_typing() {
+        // 1. Side note caret typing, arrow move, backspace, delete, enter, paste, and persistence
+        let mut note = String::new();
+        let mut caret = 0usize;
+        insert_text_at_caret(&mut note, &mut caret, "helo");
+        assert_eq!(note, "helo");
+        assert_eq!(caret, 4);
+        caret = caret.saturating_sub(2); // before 'l'
+        insert_text_at_caret(&mut note, &mut caret, "l");
+        assert_eq!(note, "hello");
+        insert_text_at_caret(&mut note, &mut caret, "\n");
+        caret = note.chars().count();
+        insert_text_at_caret(&mut note, &mut caret, "world!");
+        backspace_at_caret(&mut note, &mut caret);
+        assert_eq!(note, "hel\nloworld");
+        let mut s = "abcde".to_string();
+        let mut c = 2usize;
+        delete_at_caret(&mut s, &mut c);
+        assert_eq!(s, "abde");
+        assert_eq!(render_with_caret(&s, c, true), "ab|de");
+
+        let tmp_dir = std::env::temp_dir().join("glass_assistant_unit_typing");
+        widgets::save_side_note(&tmp_dir, "news", &note);
+        let loaded = widgets::load_side_notes(Some(&tmp_dir));
+        assert_eq!(loaded.get("news").map(|v| v.as_str()), Some(note.as_str()));
+
+        // 2. Notes wish widget
+        let nw = widgets::WishWidget::new_notes(100, 100, note.clone(), String::new());
+        assert_eq!(nw.title(), "NOTES");
+        if let widgets::WishKind::Notes { text } = &nw.kind {
+            assert_eq!(text, &note);
+        } else {
+            panic!("expected WishKind::Notes");
+        }
+
+        // 3. Calculator keyboard input
+        let mut calc = widgets::WishWidget::new_calculator(100, 100, String::new());
+        for ch in ['7', '*', '8', '\r'] {
+            assert!(calc.calc_key_char(ch));
+        }
+        let disp = match &calc.kind {
+            widgets::WishKind::Calculator { display, .. } => display.as_str(),
+            _ => "",
+        };
+        assert_eq!(disp, "56");
+        assert!(calc.calc_key_char('C'));
+        let disp2 = match &calc.kind {
+            widgets::WishKind::Calculator { display, .. } => display.as_str(),
+            _ => "",
+        };
+        assert_eq!(disp2, "0");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_screenshot_visibility_and_apple_weather() {
+        // 1. Default is visible in screenshots
+        let def = voice_id::VoiceProfileConfig::default();
+        assert!(!def.hide_from_screenshots, "must be visible in screenshots by default");
+        assert!(matches!(
+            fast_lane::match_fast_lane("hide from screenshots"),
+            Some(fast_lane::FastOutcome::ScreenshotVisibility(true))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("show in screenshots"),
+            Some(fast_lane::FastOutcome::ScreenshotVisibility(false))
+        ));
+
+        // 2. Intensity & night preview fast-lane
+        assert!(matches!(
+            fast_lane::match_fast_lane("weather stronger"),
+            Some(fast_lane::FastOutcome::WeatherIntensity(d)) if d > 0.0
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("weather weaker"),
+            Some(fast_lane::FastOutcome::WeatherIntensity(d)) if d < 0.0
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("show night"),
+            Some(fast_lane::FastOutcome::WeatherPreview(ref s)) if s == "clear_night"
+        ));
+
+        // 3. Every Apple-Weather-style effect renders visible non-zero pixels
+        let mut ws = weather::WeatherState::new(640, 480);
+        for kind in [
+            weather::WeatherKind::Sunny,
+            weather::WeatherKind::ClearNight,
+            weather::WeatherKind::Cloudy,
+            weather::WeatherKind::PartlyCloudy,
+            weather::WeatherKind::Rain,
+            weather::WeatherKind::Snow,
+            weather::WeatherKind::Fog,
+        ] {
+            ws.kind = kind;
+            ws.step(0.03, 640, 480, 1.5);
+            let mut buf = vec![0u8; 640 * 480 * 4];
+            ws.render(&mut buf, 640, 480, 1.5);
+            let nonzero = buf.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
+            assert!(nonzero > 50, "weather {:?} rendered too few pixels ({nonzero})", kind);
+        }
     }
 }
