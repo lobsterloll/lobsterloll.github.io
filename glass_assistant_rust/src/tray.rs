@@ -10,8 +10,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTBUTTON, TPM_RIGHTALIGN, TrackPopupMenu, WM_APP, WM_NULL,
+    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTBUTTON, TPM_RIGHTALIGN, TrackPopupMenu, WM_APP,
+    WM_NULL,
 };
 
 pub const WM_TRAYICON: u32 = WM_APP + 1;
@@ -26,6 +27,9 @@ pub const ID_TRAY_RESET_DEFAULT: usize = 1007;
 pub const ID_TRAY_QUIT: usize = 1008;
 pub const ID_TRAY_WAKE: usize = 1009;
 pub const ID_TRAY_SCREENSHOT: usize = 1010;
+pub const ID_TRAY_CURSOR: usize = 1011;
+pub const ID_TRAY_PILOT: usize = 1012;
+pub const ID_TRAY_LOCAL_AI: usize = 1013;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -139,6 +143,9 @@ impl TrayIcon {
         active_profile: &str,
         wake_on: bool,
         visible_in_screenshots: bool,
+        cursor_on: bool,
+        pilot_on: bool,
+        local_ai_on: bool,
     ) {
         unsafe {
             let hmenu = CreatePopupMenu();
@@ -157,15 +164,30 @@ impl TrayIcon {
                 "Screenshots: Hidden (Show)"
             };
             let prof_lbl = format!("Profile: {active_profile} (List)");
-            for (id, label) in [
-                (ID_TRAY_TOGGLE, "Talk / Interrupt (F8)"),
-                (ID_TRAY_WAKE, wake_lbl),
-                (ID_TRAY_VISION, vision_lbl.as_str()),
-                (ID_TRAY_SCREENSHOT, ss_lbl),
-                (ID_TRAY_STOP, "Stop Current Task (Esc)"),
+            for (id, label, flags) in [
+                (ID_TRAY_TOGGLE, "Talk / Interrupt (F8)", MF_STRING),
+                (ID_TRAY_WAKE, wake_lbl, MF_STRING),
+                (ID_TRAY_VISION, vision_lbl.as_str(), MF_STRING),
+                (ID_TRAY_SCREENSHOT, ss_lbl, MF_STRING),
+                (
+                    ID_TRAY_CURSOR,
+                    "Assistant cursor",
+                    MF_STRING | if cursor_on { MF_CHECKED } else { MF_UNCHECKED },
+                ),
+                (
+                    ID_TRAY_PILOT,
+                    "Pilot safety",
+                    MF_STRING | if pilot_on { MF_CHECKED } else { MF_UNCHECKED },
+                ),
+                (
+                    ID_TRAY_LOCAL_AI,
+                    "Local AI",
+                    MF_STRING | if local_ai_on { MF_CHECKED } else { MF_UNCHECKED },
+                ),
+                (ID_TRAY_STOP, "Stop Current Task (Esc)", MF_STRING),
             ] {
                 let w = to_wide(label);
-                AppendMenuW(hmenu, MF_STRING, id, w.as_ptr());
+                AppendMenuW(hmenu, flags, id, w.as_ptr());
             }
             AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
             for (id, label) in [

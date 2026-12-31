@@ -19,10 +19,24 @@ pub struct VoiceProfileConfig {
     pub hide_from_screenshots: bool,
     #[serde(default = "default_weather_intensity")]
     pub weather_intensity: f32,
+    #[serde(default = "default_cursor_on")]
+    pub assistant_cursor_enabled: bool,
+    #[serde(default = "default_true")]
+    pub pilot_safety_enabled: bool,
+    #[serde(default = "default_true")]
+    pub local_ai_enabled: bool,
 }
 
 fn default_weather_intensity() -> f32 {
     1.0
+}
+
+fn default_cursor_on() -> bool {
+    true
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_wake_word() -> String {
@@ -43,6 +57,9 @@ impl Default for VoiceProfileConfig {
             similarity_threshold: default_threshold(),
             hide_from_screenshots: false,
             weather_intensity: 1.0,
+            assistant_cursor_enabled: true,
+            pilot_safety_enabled: true,
+            local_ai_enabled: true,
         }
     }
 }

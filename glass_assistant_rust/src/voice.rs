@@ -184,6 +184,171 @@ pub fn record_phrase(
     Some(all)
 }
 
+/// Fast short-answer mic capture for Pilot confirmation (yes/no/cancel/stop).
+/// Starts buffering immediately with zero startup discard, triggers `on_speech_start`
+/// as soon as voice energy crosses threshold, and finalizes after 400ms of trailing silence.
+pub fn record_short_answer<F>(
+    stop_flag: &AtomicBool,
+    audio_level: &AtomicU32,
+    max_wait_s: f32,
+    on_speech_start: F,
+    partial_tx: Option<mpsc::Sender<Vec<i16>>>,
+) -> Option<Vec<i16>>
+where
+    F: Fn(),
+{
+    let fmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: 1,
+        nSamplesPerSec: SAMPLE_RATE,
+        nAvgBytesPerSec: SAMPLE_RATE * 2,
+        nBlockAlign: 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    let mut hwi: HWAVEIN = std::ptr::null_mut();
+    let rc = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, 0) };
+    if rc != 0 || hwi.is_null() {
+        return None;
+    }
+
+    const NUM_BUFS: usize = 4;
+    let mut raw_bufs: Vec<Vec<u8>> = (0..NUM_BUFS).map(|_| vec![0u8; BLOCK_BYTES]).collect();
+    let mut hdrs: Vec<WAVEHDR> = raw_bufs
+        .iter_mut()
+        .map(|b| WAVEHDR {
+            lpData: b.as_mut_ptr(),
+            dwBufferLength: BLOCK_BYTES as u32,
+            dwBytesRecorded: 0,
+            dwUser: 0,
+            dwFlags: 0,
+            dwLoops: 0,
+            lpNext: std::ptr::null_mut(),
+            reserved: 0,
+        })
+        .collect();
+
+    unsafe {
+        for h in hdrs.iter_mut() {
+            waveInPrepareHeader(hwi, h, std::mem::size_of::<WAVEHDR>() as u32);
+            waveInAddBuffer(hwi, h, std::mem::size_of::<WAVEHDR>() as u32);
+        }
+        waveInStart(hwi);
+    }
+
+    let mut idx = 0usize;
+    let mut read_block = |stop: &AtomicBool| -> Option<Vec<i16>> {
+        let hdr_ptr = &mut hdrs[idx] as *mut WAVEHDR;
+        let t0 = Instant::now();
+        unsafe {
+            while ((*hdr_ptr).dwFlags & 0x0000_0001) == 0 {
+                if stop.load(Ordering::Relaxed) || t0.elapsed() > Duration::from_secs(2) {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let bytes_rec = ((*hdr_ptr).dwBytesRecorded as usize).min(BLOCK_BYTES);
+            let mut out = Vec::with_capacity(bytes_rec / 2);
+            for chunk in raw_bufs[idx][..bytes_rec].chunks_exact(2) {
+                out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            (*hdr_ptr).dwFlags &= !0x0000_0001;
+            waveInAddBuffer(hwi, hdr_ptr, std::mem::size_of::<WAVEHDR>() as u32);
+            idx = (idx + 1) % NUM_BUFS;
+            Some(out)
+        }
+    };
+
+    let mut ambient = 140.0f32;
+    let mut threshold = 260.0f32;
+    let max_wait_chunks = (max_wait_s * 10.0).max(5.0) as usize;
+    let max_speech_chunks = 30usize; // 3.0s cap for short answers
+    let mut chunks: Vec<Vec<i16>> = Vec::new();
+    let mut speech_started = false;
+    let mut speech_chunks = 0usize;
+    let mut silence_chunks = 0usize;
+    let mut waited_chunks = 0usize;
+    let mut partial_sent = false;
+
+    while speech_chunks < max_speech_chunks && !stop_flag.load(Ordering::Relaxed) {
+        let Some(blk) = read_block(stop_flag) else {
+            break;
+        };
+        let rms = block_rms(&blk);
+        if !speech_started {
+            if waited_chunks == 0 {
+                ambient = rms.max(110.0).min(420.0);
+                threshold = (ambient * 1.9).clamp(220.0, 780.0);
+            } else {
+                ambient = ambient * 0.9 + rms.min(ambient * 1.4) * 0.1;
+                threshold = (ambient * 1.9).clamp(220.0, 780.0);
+            }
+        }
+        let lvl = ((rms - ambient * 0.6) / 1800.0).clamp(0.0, 1.0);
+        audio_level.store(lvl.to_bits(), Ordering::Relaxed);
+
+        if !speech_started {
+            chunks.push(blk);
+            if rms > threshold {
+                speech_started = true;
+                speech_chunks = 1;
+                silence_chunks = 0;
+                on_speech_start();
+            } else {
+                if chunks.len() > 2 {
+                    chunks.remove(0);
+                }
+                waited_chunks += 1;
+                if waited_chunks >= max_wait_chunks {
+                    break;
+                }
+            }
+        } else {
+            chunks.push(blk);
+            speech_chunks += 1;
+            if !partial_sent && speech_chunks >= 7 {
+                partial_sent = true;
+                if let Some(ref tx) = partial_tx {
+                    let mut snap = Vec::with_capacity(chunks.len() * BLOCK_SAMPLES);
+                    for c in &chunks {
+                        snap.extend_from_slice(c);
+                    }
+                    let _ = tx.send(snap);
+                }
+            }
+            if rms < threshold * 0.65 {
+                silence_chunks += 1;
+                if silence_chunks >= 4 {
+                    break;
+                }
+            } else {
+                silence_chunks = 0;
+            }
+        }
+    }
+
+    audio_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+    unsafe {
+        waveInStop(hwi);
+        waveInReset(hwi);
+        for h in hdrs.iter_mut() {
+            waveInUnprepareHeader(hwi, h, std::mem::size_of::<WAVEHDR>() as u32);
+        }
+        waveInClose(hwi);
+    }
+
+    if !speech_started || chunks.len() < 2 || stop_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let mut all = Vec::with_capacity(chunks.len() * BLOCK_SAMPLES);
+    for c in chunks {
+        all.extend_from_slice(&c);
+    }
+    Some(all)
+}
+
 fn resolve_user_stt_key() -> Option<String> {
     if let Ok(k) = std::env::var("GLASS_GOOGLE_STT_KEY") {
         let trimmed = k.trim();

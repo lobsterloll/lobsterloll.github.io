@@ -4,6 +4,8 @@ mod actions;
 mod brain;
 mod camera;
 mod fast_lane;
+mod glass_ai;
+mod pilot;
 mod profiles;
 mod secretary;
 mod tray;
@@ -46,10 +48,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_END, VK_ESCAPE, VK_F8, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowLongW, GWL_EXSTYLE, HTTRANSPARENT, IsWindow,
-    LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GWL_EXSTYLE, HTTRANSPARENT,
+    IsWindow, LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN,
@@ -253,6 +255,12 @@ struct SharedState {
     weather_enabled: bool,
     weather_override: Option<weather::WeatherKind>,
     weather_show_until: Option<Instant>,
+    cursor_preview_until: Option<Instant>,
+    pending_pilot_prompt: Option<String>,
+    pilot_status_text: String,
+    pilot_click_decision: Option<bool>,
+    pilot_hover: Option<bool>,
+    pilot_wait_stop: Arc<AtomicBool>,
     weather_cond: Arc<Mutex<(weather::WeatherKind, String)>>,
     math_steps: Vec<brain::MathStep>,
     math_reveal: usize,
@@ -272,6 +280,7 @@ struct SharedState {
     brain: Arc<AntigravityBrain>,
     speaker: Arc<VoiceSpeaker>,
     camera: Arc<CameraManager>,
+    glass_ai: Arc<Option<glass_ai::GlassAi>>,
 }
 
 impl SharedState {
@@ -304,6 +313,12 @@ impl SharedState {
             weather_enabled: true,
             weather_override: None,
             weather_show_until: None,
+            cursor_preview_until: None,
+            pending_pilot_prompt: None,
+            pilot_status_text: String::new(),
+            pilot_click_decision: None,
+            pilot_hover: None,
+            pilot_wait_stop: Arc::new(AtomicBool::new(false)),
             weather_cond: Arc::new(Mutex::new((weather::WeatherKind::None, String::new()))),
             math_steps: Vec::new(),
             math_reveal: 0,
@@ -323,6 +338,7 @@ impl SharedState {
             brain: Arc::new(AntigravityBrain::new()),
             speaker: Arc::new(VoiceSpeaker::new()),
             camera: Arc::new(CameraManager::new()),
+            glass_ai: Arc::new(glass_ai::GlassAi::load_beside_exe()),
         }
     }
 }
@@ -501,6 +517,17 @@ fn run_voice_enrollment(
 fn log_wake_event(line: &str) {
     use std::io::Write;
     let p = std::env::temp_dir().join("glass_assistant_rust_agy").join("wake.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let now = chrono::Local::now().format("%H:%M:%S");
+        let _ = writeln!(f, "[{now}] {line}");
+    }
+}
+
+fn log_cursor_event(line: &str) {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join("glass_assistant_rust_agy");
+    let _ = fs::create_dir_all(&dir);
+    let p = dir.join("cursor.log");
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
         let now = chrono::Local::now().format("%H:%M:%S");
         let _ = writeln!(f, "[{now}] {line}");
@@ -776,6 +803,379 @@ fn clear_goal_state(shared: &Arc<Mutex<SharedState>>) {
     g.unfinished_plan.clear();
 }
 
+fn gate_and_run_actions(
+    shared: &Arc<Mutex<SharedState>>,
+    speaker: &Arc<VoiceSpeaker>,
+    audio_level: &Arc<AtomicU32>,
+    session_gen: &Arc<AtomicU64>,
+    my_gen: u64,
+    my_stop: &Arc<AtomicBool>,
+    context_text: &str,
+    pending_actions: &[brain::BrainAction],
+) -> Result<Vec<String>, String> {
+    if pending_actions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pilot_on, wait_stop) = {
+        let g = shared.lock().unwrap();
+        (g.voice_profile.pilot_safety_enabled, Arc::clone(&g.pilot_wait_stop))
+    };
+    if let Some(assess) = pilot::classify_risky_actions(context_text, pending_actions) {
+        if assess.is_credential_block {
+            pilot::log_pilot_event("credential_blocked executed=false");
+            return Err("I won't type passwords or security codes for your safety.".to_string());
+        }
+        if pilot_on {
+            actions::pause_cursor_at_action(&pending_actions[0]);
+            pilot::log_pilot_event(&format!(
+                "pilot_prompt category={} summary=\"{}\"",
+                assess.category, assess.summary
+            ));
+            let card_msg = format!("I'm about to {}. Say yes or no.", assess.summary);
+            let spoken_msg = format!("I'm about to {}. Go ahead?", assess.summary);
+            {
+                let mut g = shared.lock().unwrap();
+                g.mode = SessionMode::Listening;
+                g.pending_pilot_prompt = Some(assess.summary.clone());
+                g.pilot_status_text = "Listening...".to_string();
+                g.pilot_click_decision = None;
+                g.pilot_hover = None;
+                g.display_text = card_msg;
+                g.text_dirty = true;
+            }
+            wait_stop.store(false, Ordering::SeqCst);
+            let speak_stop = Arc::new(AtomicBool::new(false));
+            {
+                let sp_bg = Arc::clone(speaker);
+                let lvl_bg = Arc::clone(audio_level);
+                let ss_bg = Arc::clone(&speak_stop);
+                let msg_bg = spoken_msg;
+                thread::spawn(move || {
+                    sp_bg.speak_streamed(&msg_bg, &ss_bg, &lvl_bg, |_| {});
+                });
+            }
+
+            let mut last_activity = Instant::now();
+            let mut decision = pilot::ConfirmDecision::Unclear;
+            let mut source = "timeout";
+            while !is_stale_or_stopped(session_gen, my_gen, my_stop) {
+                if let Some(clicked) = shared.lock().unwrap().pilot_click_decision.take() {
+                    speak_stop.store(true, Ordering::SeqCst);
+                    decision = if clicked {
+                        pilot::ConfirmDecision::Yes
+                    } else {
+                        pilot::ConfirmDecision::No
+                    };
+                    source = "click";
+                    break;
+                }
+                let elapsed_idle = last_activity.elapsed();
+                if elapsed_idle >= Duration::from_secs(15) {
+                    break;
+                }
+                let rem = (Duration::from_secs(15) - elapsed_idle)
+                    .as_secs_f32()
+                    .clamp(0.5, 15.0);
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.mode = SessionMode::Listening;
+                    if g.pilot_status_text.is_empty() {
+                        g.pilot_status_text = "Listening...".to_string();
+                    }
+                }
+                wait_stop.store(false, Ordering::SeqCst);
+                let (ptx, prx) = std::sync::mpsc::channel::<Vec<i16>>();
+                let partial_dec = Arc::new(Mutex::new(None::<(pilot::ConfirmDecision, String)>));
+                let pdec_bg = Arc::clone(&partial_dec);
+                let pwait_bg = Arc::clone(&wait_stop);
+                let psh_bg = Arc::clone(shared);
+                thread::spawn(move || {
+                    if let Ok(ppcm) = prx.recv() {
+                        if let Some(ans) = voice::transcribe_google(&ppcm) {
+                            let d = pilot::parse_confirm_answer(&ans);
+                            pilot::log_pilot_event(&format!(
+                                "pilot_heard kind=partial transcript=\"{ans}\" decision={d:?}"
+                            ));
+                            {
+                                let mut g = psh_bg.lock().unwrap();
+                                g.pilot_status_text = format!("Heard: \"{ans}\"");
+                            }
+                            if d != pilot::ConfirmDecision::Unclear {
+                                *pdec_bg.lock().unwrap() = Some((d, ans));
+                                pwait_bg.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+
+                let ss_speech = Arc::clone(&speak_stop);
+                let pcm_opt = voice::record_short_answer(
+                    &wait_stop,
+                    audio_level,
+                    rem,
+                    move || {
+                        ss_speech.store(true, Ordering::SeqCst);
+                    },
+                    Some(ptx),
+                );
+                if let Some(clicked) = shared.lock().unwrap().pilot_click_decision.take() {
+                    speak_stop.store(true, Ordering::SeqCst);
+                    decision = if clicked {
+                        pilot::ConfirmDecision::Yes
+                    } else {
+                        pilot::ConfirmDecision::No
+                    };
+                    source = "click";
+                    break;
+                }
+                if is_stale_or_stopped(session_gen, my_gen, my_stop) {
+                    source = "esc";
+                    break;
+                }
+                if let Some((pd, _)) = partial_dec.lock().unwrap().take() {
+                    decision = pd;
+                    source = "voice_partial";
+                    break;
+                }
+                if let Some(pcm) = pcm_opt {
+                    last_activity = Instant::now();
+                    {
+                        let mut g = shared.lock().unwrap();
+                        g.pilot_status_text = "Checking voice...".to_string();
+                    }
+                    if let Some(ans) = voice::transcribe_google(&pcm) {
+                        let d = pilot::parse_confirm_answer(&ans);
+                        pilot::log_pilot_event(&format!(
+                            "pilot_heard kind=final transcript=\"{ans}\" decision={d:?}"
+                        ));
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.pilot_status_text = format!("Heard: \"{ans}\"");
+                        }
+                        if d != pilot::ConfirmDecision::Unclear {
+                            decision = d;
+                            source = "voice";
+                            break;
+                        }
+                    } else {
+                        pilot::log_pilot_event("pilot_heard kind=final transcript=\"\" decision=Unclear");
+                        let mut g = shared.lock().unwrap();
+                        g.pilot_status_text = "Listening... (didn't catch that)".to_string();
+                    }
+                    last_activity = Instant::now();
+                }
+            }
+            speak_stop.store(true, Ordering::SeqCst);
+            {
+                let mut g = shared.lock().unwrap();
+                g.pending_pilot_prompt = None;
+                g.pilot_status_text.clear();
+                g.pilot_click_decision = None;
+                g.pilot_hover = None;
+            }
+            if is_stale_or_stopped(session_gen, my_gen, my_stop) {
+                actions::report_cursor_done();
+                pilot::log_pilot_event(&format!(
+                    "pilot_answer=stopped source=esc executed=false summary=\"{}\"",
+                    assess.summary
+                ));
+                return Err("Stopped.".to_string());
+            }
+            match decision {
+                pilot::ConfirmDecision::Yes => {
+                    pilot::log_pilot_event(&format!(
+                        "pilot_answer=yes source={source} executed=true summary=\"{}\"",
+                        assess.summary
+                    ));
+                }
+                pilot::ConfirmDecision::No => {
+                    actions::report_cursor_done();
+                    pilot::log_pilot_event(&format!(
+                        "pilot_answer=no source={source} executed=false summary=\"{}\"",
+                        assess.summary
+                    ));
+                    return Err("Okay, cancelled.".to_string());
+                }
+                pilot::ConfirmDecision::Unclear => {
+                    actions::report_cursor_done();
+                    pilot::log_pilot_event(&format!(
+                        "pilot_answer=unclear source={source} executed=false summary=\"{}\"",
+                        assess.summary
+                    ));
+                    return Err("No confirmation heard, so I didn't do it.".to_string());
+                }
+            }
+        }
+    }
+    if is_stale_or_stopped(session_gen, my_gen, my_stop) {
+        actions::report_cursor_done();
+        return Err("Stopped.".to_string());
+    }
+    Ok(actions::run_actions(pending_actions, Some(my_stop)))
+}
+
+fn resolve_local_ai_outcome(
+    pred: &glass_ai::Prediction,
+    user_text: &str,
+    shared: &Arc<Mutex<SharedState>>,
+    camera: &Arc<CameraManager>,
+) -> Option<FastOutcome> {
+    let slots = glass_ai::extract_slots(&pred.intent, user_text);
+    let low = user_text.to_lowercase();
+    match pred.intent.as_str() {
+        "open_app" => {
+            let app = slots.app?;
+            Some(FastOutcome::Actions {
+                text: format!("Opening {app}."),
+                actions: vec![brain::BrainAction {
+                    kind: "open".into(),
+                    target: app,
+                    ..Default::default()
+                }],
+            })
+        }
+        "close_app" => {
+            let app = slots.app?;
+            Some(FastOutcome::Actions {
+                text: format!("Closing {app}."),
+                actions: vec![brain::BrainAction {
+                    kind: "keys".into(),
+                    keys: vec!["alt".into(), "f4".into()],
+                    target: app.clone(),
+                    label: format!("close {app}"),
+                    ..Default::default()
+                }],
+            })
+        }
+        "close_widget" => {
+            let w = slots.widget.unwrap_or_else(|| "last".to_string());
+            if w == "news" {
+                Some(FastOutcome::CloseNews)
+            } else {
+                Some(FastOutcome::CloseWidget(w))
+            }
+        }
+        "move_widget" => Some(FastOutcome::MoveWidget {
+            target: slots.widget.unwrap_or_else(|| "last".to_string()),
+            position: slots.position.unwrap_or_else(|| "top right".to_string()),
+        }),
+        "calculator" => Some(FastOutcome::SpawnWidget("calculator".to_string())),
+        "timer" => Some(FastOutcome::SpawnWidget("timer".to_string())),
+        "note" => {
+            if low.contains("list") || low.contains("show notes") || low.contains("my notes") {
+                Some(FastOutcome::ListNotes)
+            } else {
+                Some(FastOutcome::SpawnWidget("notes".to_string()))
+            }
+        }
+        "reminder" => {
+            if low.contains("list") || low.contains("show") || low.contains("what") {
+                Some(FastOutcome::ListReminders)
+            } else {
+                None
+            }
+        }
+        "news" => Some(FastOutcome::ShowNews),
+        "email" => Some(FastOutcome::CheckMail),
+        "calendar" => {
+            if low.contains("tomorrow") {
+                Some(FastOutcome::CalendarTomorrow)
+            } else {
+                Some(FastOutcome::CalendarToday)
+            }
+        }
+        "morning_brief" => Some(FastOutcome::MorningBriefing),
+        "weather" => {
+            let (kind, desc) = shared.lock().unwrap().weather_cond.lock().unwrap().clone();
+            {
+                let mut g = shared.lock().unwrap();
+                g.weather_enabled = true;
+                g.weather_override = None;
+                g.weather_show_until = Some(Instant::now() + Duration::from_secs(5));
+            }
+            let msg = if desc.is_empty() {
+                "Showing current weather.".to_string()
+            } else {
+                format!("Current weather: {desc}.")
+            };
+            let _ = kind;
+            Some(FastOutcome::Reply {
+                text: msg,
+                end_conversation: false,
+                expect_reply: true,
+            })
+        }
+        "camera_on" => {
+            camera.start();
+            Some(FastOutcome::Reply {
+                text: "Camera is on.".to_string(),
+                end_conversation: false,
+                expect_reply: true,
+            })
+        }
+        "camera_off" => {
+            camera.stop();
+            Some(FastOutcome::Reply {
+                text: "Camera is off.".to_string(),
+                end_conversation: false,
+                expect_reply: true,
+            })
+        }
+        "pixel_mode" => {
+            fast_lane::match_fast_lane("pixel mode").or(None)
+        }
+        "default_mode" => {
+            fast_lane::match_fast_lane("default mode").or(None)
+        }
+        "wake_on" => Some(FastOutcome::EnableWakeWord),
+        "wake_off" => Some(FastOutcome::DisableWakeWord),
+        "screenshot_toggle" => {
+            let cur_hidden = shared.lock().unwrap().voice_profile.hide_from_screenshots;
+            Some(FastOutcome::ScreenshotVisibility(cur_hidden))
+        }
+        "media_pause" => fast_lane::match_fast_lane("pause"),
+        "media_play" => fast_lane::match_fast_lane("resume"),
+        "media_next" => Some(FastOutcome::Actions {
+            text: "Skipping track.".to_string(),
+            actions: vec![brain::BrainAction {
+                kind: "keys".into(),
+                keys: vec!["media_next_track".into()],
+                ..Default::default()
+            }],
+        }),
+        "volume_up" => fast_lane::match_fast_lane("volume up"),
+        "volume_down" => fast_lane::match_fast_lane("volume down"),
+        "volume_set" => {
+            let v = slots.volume?;
+            fast_lane::match_fast_lane(&format!("set volume to {v}")).or_else(|| {
+                Some(FastOutcome::Reply {
+                    text: format!("Volume {v}%."),
+                    end_conversation: false,
+                    expect_reply: true,
+                })
+            })
+        }
+        "stop_dismiss" => Some(FastOutcome::Reply {
+            text: "Okay, I'll step back.".to_string(),
+            end_conversation: true,
+            expect_reply: false,
+        }),
+        "scroll" => {
+            let dir = if low.contains("up") { "up" } else { "down" };
+            Some(FastOutcome::Actions {
+                text: format!("Scrolling {dir}."),
+                actions: vec![brain::BrainAction {
+                    kind: "scroll".into(),
+                    direction: dir.into(),
+                    amount: 5,
+                    ..Default::default()
+                }],
+            })
+        }
+        _ => None,
+    }
+}
+
 fn run_conversation_loop(
     shared: Arc<Mutex<SharedState>>,
     my_gen: u64,
@@ -895,11 +1295,44 @@ fn run_conversation_loop(
         }
 
         let mut actions_taken = Vec::new();
+        let (local_ai_on, ai_arc) = {
+            let g = shared.lock().unwrap();
+            (g.voice_profile.local_ai_enabled, Arc::clone(&g.glass_ai))
+        };
+        let mut local_outcome: Option<FastOutcome> = None;
+        let mut force_gemini_negated = false;
+        if local_ai_on {
+            if let Some(ref ai) = *ai_arc {
+                let t0 = Instant::now();
+                let pred = ai.predict(&user_text);
+                let us = t0.elapsed().as_micros();
+                let route_lbl = if pred.route_local { "local" } else { "gemini" };
+                glass_ai::log_glass_ai_event(&format!(
+                    "intent={} conf={:.4} route={route_lbl} us={us} text=\"{user_text}\"",
+                    pred.intent, pred.confidence
+                ));
+                if pred.route_local {
+                    local_outcome = resolve_local_ai_outcome(&pred, &user_text, &shared, &camera);
+                } else if pred.confidence >= ai.threshold && pred.intent != "ask_gemini" {
+                    // Negation guard triggered: always route to Gemini
+                    force_gemini_negated = true;
+                }
+            }
+        }
+        let fast_match = if local_outcome.is_some() {
+            local_outcome
+        } else if force_gemini_negated {
+            None
+        } else {
+            fast_lane::match_fast_lane(&user_text)
+        };
         let (reply, expect_reply, end_conv, stay_awake) =
-            if let Some(outcome) = fast_lane::match_fast_lane(&user_text) {
+            if let Some(outcome) = fast_match {
                 match outcome {
                     FastOutcome::StopImmediate => {
                         actions::release_all_holds();
+                        actions::report_cursor_done();
+                        pilot::log_pilot_event("voice_stop_immediate");
                         if shared.lock().unwrap().session_gen.load(Ordering::SeqCst) == my_gen {
                             apply_camera_privacy_on_idle(&camera);
                             let mut g = shared.lock().unwrap();
@@ -915,9 +1348,22 @@ fn run_conversation_loop(
                         expect_reply,
                     } => (text, expect_reply, end_conversation, expect_reply && !end_conversation),
                     FastOutcome::Actions { text, actions } => {
-                        actions::run_actions(&actions, Some(&my_stop));
-                        actions_taken = actions;
-                        (text, false, false, false)
+                        match gate_and_run_actions(
+                            &shared,
+                            &speaker,
+                            &audio_level,
+                            &session_gen,
+                            my_gen,
+                            &my_stop,
+                            &user_text,
+                            &actions,
+                        ) {
+                            Ok(_) => {
+                                actions_taken = actions;
+                                (text, false, false, false)
+                            }
+                            Err(msg) => (msg, false, false, false),
+                        }
                     }
                     FastOutcome::ShowNews => {
                         spawn_news_fetch(&shared);
@@ -1136,6 +1582,51 @@ fn run_conversation_loop(
                             "Okay, I'm now visible in screenshots."
                         };
                         (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::AssistantCursor(on) => {
+                        let mut g = shared.lock().unwrap();
+                        g.voice_profile.assistant_cursor_enabled = on;
+                        if !on {
+                            g.cursor_preview_until = None;
+                        }
+                        let vp = g.voice_profile.clone();
+                        drop(g);
+                        if let Some(base) = profiles::get_user_data_dir() {
+                            let _ = voice_id::save_voice_profile(&base, &vp);
+                        }
+                        log_cursor_event(&format!("cursor_toggle_voice enabled={on}"));
+                        let msg = if on {
+                            "Golden cursor turned on."
+                        } else {
+                            "Golden cursor turned off."
+                        };
+                        (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::PilotSafety(on) => {
+                        let mut g = shared.lock().unwrap();
+                        g.voice_profile.pilot_safety_enabled = on;
+                        let vp = g.voice_profile.clone();
+                        drop(g);
+                        if let Some(base) = profiles::get_user_data_dir() {
+                            let _ = voice_id::save_voice_profile(&base, &vp);
+                        }
+                        pilot::log_pilot_event(&format!("pilot_toggle_voice enabled={on}"));
+                        let msg = if on {
+                            "Pilot safety turned on."
+                        } else {
+                            "Pilot safety turned off."
+                        };
+                        (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::CursorPreview => {
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.voice_profile.assistant_cursor_enabled = true;
+                            g.cursor_preview_until = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        actions::report_cursor_at_current(true);
+                        log_cursor_event("cursor_preview_5s_voice");
+                        ("Showing the golden cursor here for 5 seconds.".to_string(), true, false, true)
                     }
                     FastOutcome::ClearMath => {
                         let mut g = shared.lock().unwrap();
@@ -1554,6 +2045,16 @@ fn run_conversation_loop(
                             }
                         }
                     }
+                    if let Some(cur_on) = res.cursor_enabled {
+                        let mut g = shared.lock().unwrap();
+                        g.voice_profile.assistant_cursor_enabled = cur_on;
+                        let vp = g.voice_profile.clone();
+                        drop(g);
+                        if let Some(base) = profiles::get_user_data_dir() {
+                            let _ = voice_id::save_voice_profile(&base, &vp);
+                        }
+                        log_cursor_event(&format!("cursor_toggle_brain enabled={cur_on}"));
+                    }
                     if res.clear_math {
                         let mut g = shared.lock().unwrap();
                         g.math_steps.clear();
@@ -1569,16 +2070,33 @@ fn run_conversation_loop(
                     }
                     let mut action_failed = false;
                     if !res.actions.is_empty() {
-                        last_step_summary =
-                            actions::run_actions(&res.actions, Some(&my_stop)).join("; ");
-                        actions_taken.extend(res.actions.clone());
-                        action_failed = last_step_summary.contains("Failed")
-                            || last_step_summary.contains("Could not");
-                        let mut g = shared.lock().unwrap();
-                        if !g.active_progress.is_empty() {
-                            g.active_progress.push_str("; ");
+                        let goal_ctx = shared.lock().unwrap().active_goal.clone();
+                        let combined_ctx = format!("{user_text} {goal_ctx} {reply_text}");
+                        match gate_and_run_actions(
+                            &shared,
+                            &speaker,
+                            &audio_level,
+                            &session_gen,
+                            my_gen,
+                            &my_stop,
+                            &combined_ctx,
+                            &res.actions,
+                        ) {
+                            Ok(logs) => {
+                                last_step_summary = logs.join("; ");
+                                actions_taken.extend(res.actions.clone());
+                                action_failed = last_step_summary.contains("Failed")
+                                    || last_step_summary.contains("Could not");
+                                let mut g = shared.lock().unwrap();
+                                if !g.active_progress.is_empty() {
+                                    g.active_progress.push_str("; ");
+                                }
+                                g.active_progress.push_str(&last_step_summary);
+                            }
+                            Err(msg) => {
+                                reply_text = msg;
+                            }
                         }
-                        g.active_progress.push_str(&last_step_summary);
                     }
                     final_tuple = (
                         reply_text,
@@ -3791,6 +4309,11 @@ struct OverlayState {
     last_hide_screenshots: bool,
     ui_fade_alpha: f32,
     weather_fade_alpha: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_alpha: f32,
+    cursor_click_age: f32,
+    last_cursor_visible: bool,
     cached_draw_cmds: Vec<DrawCmd>,
     tray: TrayIcon,
     shared: Arc<Mutex<SharedState>>,
@@ -4057,6 +4580,11 @@ impl OverlayState {
                 last_hide_screenshots: false,
                 ui_fade_alpha: 0.0,
                 weather_fade_alpha: 0.0,
+                cursor_x: 0.0,
+                cursor_y: 0.0,
+                cursor_alpha: 0.0,
+                cursor_click_age: 99.0,
+                last_cursor_visible: false,
                 cached_draw_cmds: Vec::new(),
                 tray: TrayIcon::register(hwnd),
                 shared,
@@ -4504,6 +5032,8 @@ impl OverlayState {
                 .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
             self.render_wish_widgets();
         }
+        self.render_pilot_confirm_card();
+        self.render_assistant_cursor();
 
         unsafe {
             copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
@@ -4612,19 +5142,36 @@ impl OverlayState {
 
     fn stop_active_session(&mut self) {
         actions::release_all_holds();
+        actions::report_cursor_done();
         clear_goal_state(&self.shared);
-        let mut g = self.shared.lock().unwrap();
-        g.stop_flag.store(true, Ordering::Relaxed);
-        g.session_gen.fetch_add(1, Ordering::SeqCst);
-        if g.mode != SessionMode::Idle {
-            g.display_text = "Stopped.".to_string();
-            g.text_dirty = true;
-            g.mode = SessionMode::Idle;
+        let (was_active, sp_arc, lvl_arc) = {
+            let mut g = self.shared.lock().unwrap();
+            let wa = g.mode != SessionMode::Idle;
+            g.pending_pilot_prompt = None;
+            g.pilot_status_text.clear();
+            g.pilot_click_decision = None;
+            g.pilot_hover = None;
+            g.pilot_wait_stop.store(true, Ordering::SeqCst);
+            g.stop_flag.store(true, Ordering::Relaxed);
+            g.session_gen.fetch_add(1, Ordering::SeqCst);
+            if wa {
+                g.display_text = "Stopped.".to_string();
+                g.text_dirty = true;
+                g.mode = SessionMode::Idle;
+            }
+            (wa, Arc::clone(&g.speaker), Arc::clone(&g.audio_level))
+        };
+        if was_active {
+            pilot::log_pilot_event("esc_stop");
+            let dummy_stop = AtomicBool::new(false);
+            thread::spawn(move || {
+                sp_arc.speak_streamed("Stopped.", &dummy_stop, &lvl_arc, |_| {});
+            });
         }
     }
 
     fn show_tray_menu(&self) {
-        let (mode_lbl, wake_on, vis_ss) = {
+        let (mode_lbl, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on) = {
             let g = self.shared.lock().unwrap();
             let lbl = match g.screen_mode {
                 ScreenMode::Auto => "Auto",
@@ -4635,10 +5182,14 @@ impl OverlayState {
                 lbl,
                 g.voice_profile.wake_word_enabled,
                 !g.voice_profile.hide_from_screenshots,
+                g.voice_profile.assistant_cursor_enabled,
+                g.voice_profile.pilot_safety_enabled,
+                g.voice_profile.local_ai_enabled,
             )
         };
         let active_prof = profiles::active_profile_name();
-        self.tray.show_menu(mode_lbl, &active_prof, wake_on, vis_ss);
+        self.tray
+            .show_menu(mode_lbl, &active_prof, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on);
     }
 
     fn handle_tray_command(&mut self, cmd_id: usize) {
@@ -4669,6 +5220,42 @@ impl OverlayState {
                 if let Some(base) = profiles::get_user_data_dir() {
                     let _ = voice_id::save_voice_profile(&base, &vp);
                 }
+            }
+            tray::ID_TRAY_CURSOR => {
+                let mut g = self.shared.lock().unwrap();
+                g.voice_profile.assistant_cursor_enabled = !g.voice_profile.assistant_cursor_enabled;
+                let next = g.voice_profile.assistant_cursor_enabled;
+                if !next {
+                    g.cursor_preview_until = None;
+                }
+                let vp = g.voice_profile.clone();
+                drop(g);
+                if let Some(base) = profiles::get_user_data_dir() {
+                    let _ = voice_id::save_voice_profile(&base, &vp);
+                }
+                log_cursor_event(&format!("cursor_toggle_tray enabled={next}"));
+            }
+            tray::ID_TRAY_PILOT => {
+                let mut g = self.shared.lock().unwrap();
+                g.voice_profile.pilot_safety_enabled = !g.voice_profile.pilot_safety_enabled;
+                let next = g.voice_profile.pilot_safety_enabled;
+                let vp = g.voice_profile.clone();
+                drop(g);
+                if let Some(base) = profiles::get_user_data_dir() {
+                    let _ = voice_id::save_voice_profile(&base, &vp);
+                }
+                pilot::log_pilot_event(&format!("pilot_toggle_tray enabled={next}"));
+            }
+            tray::ID_TRAY_LOCAL_AI => {
+                let mut g = self.shared.lock().unwrap();
+                g.voice_profile.local_ai_enabled = !g.voice_profile.local_ai_enabled;
+                let next = g.voice_profile.local_ai_enabled;
+                let vp = g.voice_profile.clone();
+                drop(g);
+                if let Some(base) = profiles::get_user_data_dir() {
+                    let _ = voice_id::save_voice_profile(&base, &vp);
+                }
+                glass_ai::log_glass_ai_event(&format!("local_ai_toggle_tray enabled={next}"));
             }
             tray::ID_TRAY_STOP => self.stop_active_session(),
             tray::ID_TRAY_SAVE_PROFILE => {
@@ -4978,6 +5565,37 @@ impl OverlayState {
             } else if cmd == "wake_plain" {
                 let mut g = self.shared.lock().unwrap();
                 g.mode = SessionMode::Listening;
+            } else if cmd == "cursor_demo" {
+                let mut g = self.shared.lock().unwrap();
+                g.mode = SessionMode::Listening;
+                actions::report_cursor_active(960, 520, true);
+            } else if cmd == "cursor_preview" {
+                {
+                    let mut g = self.shared.lock().unwrap();
+                    g.mode = SessionMode::Listening;
+                    g.voice_profile.assistant_cursor_enabled = true;
+                    g.cursor_preview_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+                actions::report_cursor_at_current(true);
+                log_cursor_event("cursor_preview_5s_cmd");
+            } else if cmd == "separate_cursor_click" {
+                {
+                    let mut g = self.shared.lock().unwrap();
+                    g.mode = SessionMode::Listening;
+                    g.voice_profile.assistant_cursor_enabled = true;
+                }
+                thread::spawn(|| {
+                    let _ = actions::click_at(600, 480, false, false, 0.05, None);
+                });
+            } else if cmd == "tray_menu_open" {
+                self.show_tray_menu();
+            } else if cmd == "cursor_demo_end" {
+                actions::report_cursor_done();
+                let mut g = self.shared.lock().unwrap();
+                g.pending_pilot_prompt = None;
+                g.pilot_click_decision = None;
+                g.pilot_hover = None;
+                g.mode = SessionMode::Idle;
             } else if cmd == "weather_auto" {
                 let mut g = self.shared.lock().unwrap();
                 g.weather_override = None;
@@ -5260,6 +5878,56 @@ impl OverlayState {
         if self.weather_fade_alpha > 0.01 {
             self.weather.step(dt, self.w, self.h, time_s);
         }
+        let (cursor_enabled, preview_active) = {
+            let mut g = self.shared.lock().unwrap();
+            let pa = g
+                .cursor_preview_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+            if !pa {
+                g.cursor_preview_until = None;
+            }
+            (g.voice_profile.assistant_cursor_enabled, pa)
+        };
+        let (c_active, cx_raw, cy_raw, c_click_age) = actions::get_cursor_telemetry();
+        let show_cursor_now = cursor_enabled && (preview_active || (c_active && mode != SessionMode::Idle));
+        if show_cursor_now {
+            let (tx_raw, ty_raw) = if preview_active {
+                let mut pt: POINT = unsafe { std::mem::zeroed() };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    (pt.x, pt.y)
+                } else {
+                    (cx_raw, cy_raw)
+                }
+            } else {
+                (cx_raw, cy_raw)
+            };
+            let tx = (tx_raw - self.win_x) as f32;
+            let ty = (ty_raw - self.win_y) as f32;
+            if self.cursor_alpha <= 0.02 {
+                self.cursor_x = tx;
+                self.cursor_y = ty;
+            } else {
+                let k = (1.0 - (-22.0 * dt).exp()).clamp(0.15, 1.0);
+                self.cursor_x += (tx - self.cursor_x) * k;
+                self.cursor_y += (ty - self.cursor_y) * k;
+            }
+            self.cursor_alpha = (self.cursor_alpha + 12.0 * dt).min(1.0);
+            self.cursor_click_age = c_click_age;
+            if !self.last_cursor_visible {
+                self.last_cursor_visible = true;
+                log_cursor_event(&format!(
+                    "cursor_shown x={tx_raw} y={ty_raw} preview={preview_active}"
+                ));
+            }
+        } else {
+            self.cursor_alpha = (self.cursor_alpha - 4.5 * dt).max(0.0);
+            self.cursor_click_age = (self.cursor_click_age + dt).min(99.0);
+            if self.last_cursor_visible && self.cursor_alpha <= 0.01 {
+                self.last_cursor_visible = false;
+                log_cursor_event("cursor_hidden");
+            }
+        }
         if self.cfg.pixel_ui {
             self.pixel_text.step(dt, time_s);
         }
@@ -5368,9 +6036,165 @@ impl OverlayState {
             AnimMode::Idle => {
                 let breathe = 0.5 + 0.5 * (self.phase * 0.75).sin();
                 let dot_i = 0.32 + 0.58 * breathe;
-                self.set_dot_intensity(dot_i);
+                if self.cursor_alpha > 0.01 {
+                    for i in (0..self.comp_buf.len()).step_by(4) {
+                        self.comp_buf[i] = ((self.dot_buf[i] as f32) * dot_i) as u8;
+                        self.comp_buf[i + 1] = ((self.dot_buf[i + 1] as f32) * dot_i) as u8;
+                        self.comp_buf[i + 2] = ((self.dot_buf[i + 2] as f32) * dot_i) as u8;
+                        self.comp_buf[i + 3] = ((self.dot_buf[i + 3] as f32) * dot_i) as u8;
+                    }
+                    self.render_assistant_cursor();
+                    unsafe {
+                        copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
+                    }
+                    self.buf_kind = BufKind::Full;
+                    self.current_alpha = -1;
+                    self.push_layered(1.0);
+                } else {
+                    self.set_dot_intensity(dot_i);
+                }
             }
         }
+    }
+
+    fn pilot_confirm_rects(&self) -> Option<(RECT, RECT, RECT)> {
+        let has_prompt = self.shared.lock().unwrap().pending_pilot_prompt.is_some();
+        if !has_prompt {
+            return None;
+        }
+        let cw = 390;
+        let ch = 128;
+        let x = (self.w - cw) / 2;
+        let y = 76;
+        let card = RECT {
+            left: x,
+            top: y,
+            right: x + cw,
+            bottom: y + ch,
+        };
+        let yes_btn = RECT {
+            left: x + cw - 156,
+            top: y + ch - 42,
+            right: x + cw - 86,
+            bottom: y + ch - 12,
+        };
+        let no_btn = RECT {
+            left: x + cw - 78,
+            top: y + ch - 42,
+            right: x + cw - 14,
+            bottom: y + ch - 12,
+        };
+        Some((card, yes_btn, no_btn))
+    }
+
+    fn render_pilot_confirm_card(&mut self) {
+        let Some((card, yes_btn, no_btn)) = self.pilot_confirm_rects() else {
+            return;
+        };
+        let (summary, status_txt, hover) = {
+            let g = self.shared.lock().unwrap();
+            (
+                g.pending_pilot_prompt.clone().unwrap_or_default(),
+                g.pilot_status_text.clone(),
+                g.pilot_hover,
+            )
+        };
+        let glow_rgb = self.cfg.glow_rgb;
+        NewsPanel::draw_glass_panel(&mut self.comp_buf, self.w, self.h, &card, 12.0, 1.0, true, glow_rgb);
+        let (tm, th) = self.news_panel.card_meta_raster.rasterize_mask("pilot safety · confirm action");
+        NewsPanel::draw_card_mask(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &tm,
+            th,
+            card.left + 14,
+            card.top + 10,
+            340,
+            18,
+            [255, 215, 102],
+            0.95,
+        );
+        let body = format!("About to {summary}");
+        let (bm, bh) = self
+            .news_panel
+            .card_title_raster
+            .rasterize_mask_width(&body, 360, 42, true);
+        NewsPanel::draw_card_mask(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &bm,
+            bh,
+            card.left + 14,
+            card.top + 34,
+            360,
+            42,
+            [250, 246, 236],
+            1.0,
+        );
+        let hint_text = if status_txt.is_empty() {
+            "Say yes or no (Esc cancels)"
+        } else {
+            status_txt.as_str()
+        };
+        let (hm, hh) = self.news_panel.card_meta_raster.rasterize_mask(hint_text);
+        NewsPanel::draw_card_mask(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &hm,
+            hh,
+            card.left + 14,
+            card.bottom - 34,
+            210,
+            18,
+            [215, 210, 198],
+            0.85,
+        );
+        for (br, lbl, col, is_yes) in [
+            (yes_btn, "Yes", [255, 224, 132], true),
+            (no_btn, "No", [236, 232, 220], false),
+        ] {
+            let hovered = hover == Some(is_yes);
+            NewsPanel::draw_glass_panel(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &br,
+                7.0,
+                1.0,
+                hovered,
+                glow_rgb,
+            );
+            let (lm, lh) = self.news_panel.card_meta_raster.rasterize_mask(lbl);
+            NewsPanel::draw_card_mask(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &lm,
+                lh,
+                br.left + 20,
+                br.top + 7,
+                40,
+                18,
+                col,
+                1.0,
+            );
+        }
+    }
+
+    fn render_assistant_cursor(&mut self) {
+        draw_golden_cursor(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            self.cursor_x,
+            self.cursor_y,
+            self.cursor_alpha,
+            self.cursor_click_age,
+            self.cfg.glow_rgb,
+        );
     }
 
     fn all_occupied_rects(&self) -> Vec<RECT> {
@@ -5402,6 +6226,9 @@ impl OverlayState {
             if let Some(nr) = wgt.side_note_rect(self.w) {
                 rects.push(nr);
             }
+        }
+        if let Some((card, _, _)) = self.pilot_confirm_rects() {
+            rects.push(card);
         }
         if rects.is_empty() {
             if self.news_panel.hit_visible {
@@ -5957,6 +6784,125 @@ impl OverlayState {
 
 static mut STATE_PTR: *mut OverlayState = null_mut();
 
+fn draw_golden_cursor(
+    dst: &mut [u8],
+    w: i32,
+    h: i32,
+    cx: f32,
+    cy: f32,
+    alpha: f32,
+    click_age_s: f32,
+    glow_rgb: [f32; 3],
+) {
+    if alpha <= 0.01 || w <= 0 || h <= 0 {
+        return;
+    }
+    let [gr, gg, gb] = glow_rgb;
+    let halo_r = 26.0f32;
+    let x0 = (cx - 38.0).floor().max(0.0) as i32;
+    let x1 = (cx + 42.0).ceil().min((w - 1) as f32) as i32;
+    let y0 = (cy - 38.0).floor().max(0.0) as i32;
+    let y1 = (cy + 42.0).ceil().min((h - 1) as f32) as i32;
+
+    // Click pulse ripple ring
+    let ripple_on = click_age_s >= 0.0 && click_age_s < 0.48;
+    let ripple_t = (click_age_s / 0.48).clamp(0.0, 1.0);
+    let ripple_r = 8.0 + ripple_t * 28.0;
+    let ripple_a = if ripple_on {
+        (1.0 - ripple_t).powf(1.4) * 0.85 * alpha
+    } else {
+        0.0
+    };
+
+    // Angled pointer arrow vertices relative to hotspot (0, 0)
+    let pts: [(f32, f32); 4] = [(0.0, 0.0), (16.0, 13.0), (7.0, 14.5), (3.5, 22.0)];
+    let point_in_arrow = |px: f32, py: f32| -> bool {
+        let mut inside = false;
+        let mut j = pts.len() - 1;
+        for i in 0..pts.len() {
+            let (xi, yi) = pts[i];
+            let (xj, yj) = pts[j];
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 1e-6 {
+            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    };
+
+    for py in y0..=y1 {
+        let ry = py as f32 + 0.5 - cy;
+        for px in x0..=x1 {
+            let rx = px as f32 + 0.5 - cx;
+            let dist = rx.hypot(ry);
+
+            let halo_a = if dist < halo_r {
+                (1.0 - dist / halo_r).powf(2.1) * 0.52 * alpha
+            } else {
+                0.0
+            };
+
+            let ring_a = if ripple_a > 0.01 {
+                let rd = (dist - ripple_r).abs();
+                if rd < 2.6 {
+                    (1.0 - rd / 2.6).powi(2) * ripple_a
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let inside = point_in_arrow(rx, ry);
+            let mut min_edge = 99.0f32;
+            for i in 0..pts.len() {
+                let (ax, ay) = pts[i];
+                let (bx, by) = pts[(i + 1) % pts.len()];
+                min_edge = min_edge.min(seg_dist(rx, ry, ax, ay, bx, by));
+            }
+            let arrow_a = if inside {
+                alpha * 0.96
+            } else if min_edge < 1.6 {
+                (1.0 - min_edge / 1.6) * alpha * 0.90
+            } else {
+                0.0
+            };
+
+            let pa = arrow_a.max(ring_a).max(halo_a).clamp(0.0, 1.0);
+            if pa <= 0.004 {
+                continue;
+            }
+            let (sr, sg, sb) = if inside && min_edge > 1.2 {
+                (255.0, 248.0, 214.0)
+            } else if arrow_a >= ring_a && arrow_a >= halo_a {
+                (255.0, 206.0, 74.0)
+            } else if ring_a > halo_a {
+                (255.0, 224.0, 128.0)
+            } else {
+                (gr, gg, gb)
+            };
+
+            let idx = ((py * w + px) as usize) * 4;
+            let inv = 1.0 - pa;
+            dst[idx] = (sb * pa + dst[idx] as f32 * inv).min(255.0) as u8;
+            dst[idx + 1] = (sg * pa + dst[idx + 1] as f32 * inv).min(255.0) as u8;
+            dst[idx + 2] = (sr * pa + dst[idx + 2] as f32 * inv).min(255.0) as u8;
+            dst[idx + 3] = (pa * 255.0 + dst[idx + 3] as f32 * inv).min(255.0) as u8;
+        }
+    }
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -6065,6 +7011,18 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                         }
                     }
                     if !dragged {
+                        if let Some((_, yes_btn, no_btn)) = st.pilot_confirm_rects() {
+                            let h = if lx >= yes_btn.left && lx <= yes_btn.right && ly >= yes_btn.top && ly <= yes_btn.bottom {
+                                Some(true)
+                            } else if lx >= no_btn.left && lx <= no_btn.right && ly >= no_btn.top && ly <= no_btn.bottom {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            st.shared.lock().unwrap().pilot_hover = h;
+                        } else {
+                            st.shared.lock().unwrap().pilot_hover = None;
+                        }
                         st.news_panel.handle_mouse_move(lx, ly, st.w, st.h);
                         st.email_panel.handle_mouse_move(lx, ly, st.w, st.h);
                     }
@@ -6080,8 +7038,14 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                 if !STATE_PTR.is_null() {
                     let st = &mut *STATE_PTR;
                     let mut handled = false;
+                    if let Some((card, _, _)) = st.pilot_confirm_rects() {
+                        if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
+                            handled = true;
+                        }
+                    }
                     let mut focus_note_len: Option<(String, usize)> = None;
                     let mut focus_calc: Option<String> = None;
+                    if !handled {
                     for wgt in st.wish_widgets.iter_mut().rev() {
                         if lx >= wgt.x && lx <= wgt.x + wgt.w && ly >= wgt.y && ly <= wgt.y + 32 {
                             if lx < wgt.x + wgt.w - 60 {
@@ -6109,6 +7073,7 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                                 break;
                             }
                         }
+                    }
                     }
                     if !handled {
                         if let Some(nr) = st.email_panel.news_note_rect(st.w) {
@@ -6186,6 +7151,22 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                     let st = &mut *STATE_PTR;
                     let mut remove_idx: Option<usize> = None;
                     let mut handled = false;
+                    if let Some((card, yes_btn, no_btn)) = st.pilot_confirm_rects() {
+                        if lx >= yes_btn.left && lx <= yes_btn.right && ly >= yes_btn.top && ly <= yes_btn.bottom {
+                            let mut g = st.shared.lock().unwrap();
+                            g.pilot_click_decision = Some(true);
+                            g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                            handled = true;
+                        } else if lx >= no_btn.left && lx <= no_btn.right && ly >= no_btn.top && ly <= no_btn.bottom {
+                            let mut g = st.shared.lock().unwrap();
+                            g.pilot_click_decision = Some(false);
+                            g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                            handled = true;
+                        } else if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
+                            handled = true;
+                        }
+                    }
+                    if !handled {
                     for i in (0..st.wish_widgets.len()).rev() {
                         let wgt = &mut st.wish_widgets[i];
                         if wgt.dragging {
@@ -6249,6 +7230,7 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                                 break;
                             }
                         }
+                    }
                     }
                     if let Some(idx) = remove_idx {
                         let rem_id = st.wish_widgets[idx].id.clone();
@@ -7648,5 +8630,270 @@ mod tests {
             let nonzero = buf.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
             assert!(nonzero > 50, "weather {:?} rendered too few pixels ({nonzero})", kind);
         }
+    }
+
+    #[test]
+    fn test_assistant_cursor() {
+        // 1. Default enabled + fast-lane toggles + 5s preview
+        let def = voice_id::VoiceProfileConfig::default();
+        assert!(def.assistant_cursor_enabled, "golden cursor must be on by default");
+        assert!(matches!(
+            fast_lane::match_fast_lane("cursor off"),
+            Some(fast_lane::FastOutcome::AssistantCursor(false))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("cursor on"),
+            Some(fast_lane::FastOutcome::AssistantCursor(true))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("show cursor"),
+            Some(fast_lane::FastOutcome::CursorPreview)
+        ));
+
+        // 2. Action telemetry lifecycle + 1.5s linger after report_cursor_done
+        actions::clear_cursor_telemetry_for_test();
+        actions::report_cursor_active(420, 310, true);
+        let (active, x, y, click_age) = actions::get_cursor_telemetry();
+        assert!(active && x == 420 && y == 310 && click_age < 1.0);
+        actions::report_cursor_done();
+        let (still_lingering, _, _, _) = actions::get_cursor_telemetry();
+        assert!(still_lingering, "cursor must linger ~1.5s after last control action");
+        actions::clear_cursor_telemetry_for_test();
+
+        // 3. Golden cursor renders visible pixels + click ripple
+        let mut buf = vec![0u8; 200 * 200 * 4];
+        draw_golden_cursor(&mut buf, 200, 200, 100.0, 100.0, 1.0, 0.12, [255.0, 188.0, 42.0]);
+        let nonzero = buf.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
+        assert!(nonzero > 150, "expected golden cursor + ripple pixels, got {nonzero}");
+
+        // 4. Separate cursor click MUST NOT move physical Windows cursor
+        let mut pt_before: POINT = unsafe { std::mem::zeroed() };
+        let mut pt_after: POINT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetCursorPos(&mut pt_before);
+        }
+        let delivery = actions::click_at(620, 480, false, false, 0.05, None);
+        unsafe {
+            GetCursorPos(&mut pt_after);
+        }
+        assert_eq!(
+            (pt_before.x, pt_before.y),
+            (pt_after.x, pt_after.y),
+            "physical cursor moved during assistant click!"
+        );
+        let (vis, vx, vy, _) = actions::get_cursor_telemetry();
+        assert!(vis && vx > 0 && vy > 0, "virtual cursor telemetry not updated: {delivery}");
+        actions::clear_cursor_telemetry_for_test();
+    }
+
+    #[test]
+    fn test_pilot_safety() {
+        // 1. Default ON + fast-lane toggles
+        let def = voice_id::VoiceProfileConfig::default();
+        assert!(def.pilot_safety_enabled, "pilot safety must be on by default");
+        assert!(matches!(
+            fast_lane::match_fast_lane("pilot safety off"),
+            Some(fast_lane::FastOutcome::PilotSafety(false))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("pilot safety on"),
+            Some(fast_lane::FastOutcome::PilotSafety(true))
+        ));
+
+        // 2. Risky vs Safe action classification (including plain Delete key & real target extraction)
+        let del_act = vec![brain::BrainAction {
+            kind: "keys".into(),
+            keys: vec!["Delete".into()],
+            ..Default::default()
+        }];
+        let del_assess = pilot::classify_risky_actions("delete test_trash.png", &del_act).unwrap();
+        assert!(
+            del_assess.summary.contains("test_trash.png"),
+            "expected exact target in summary, got: {}",
+            del_assess.summary
+        );
+        assert!(!del_assess.summary.contains("Recycle Bin"));
+
+        // Click without 'delete' in current utterance still caught via goal context
+        let click_del = vec![brain::BrainAction {
+            kind: "click".into(),
+            x_1000: 480,
+            y_1000: 748,
+            ..Default::default()
+        }];
+        let ctx_assess = pilot::classify_risky_actions("this one delete test_trash.png", &click_del).unwrap();
+        assert!(ctx_assess.summary.contains("test_trash.png"));
+
+        let cred_act = vec![brain::BrainAction {
+            kind: "type".into(),
+            text: "secret123".into(),
+            ..Default::default()
+        }];
+        let cred = pilot::classify_risky_actions("type my password", &cred_act).unwrap();
+        assert!(cred.is_credential_block);
+
+        let safe_open = vec![brain::BrainAction {
+            kind: "open".into(),
+            target: "notepad".into(),
+            ..Default::default()
+        }];
+        assert!(pilot::classify_risky_actions("open notepad", &safe_open).is_none());
+
+        let safe_click = vec![brain::BrainAction {
+            kind: "click".into(),
+            x_1000: 500,
+            y_1000: 500,
+            ..Default::default()
+        }];
+        assert!(pilot::classify_risky_actions("click there", &safe_click).is_none());
+
+        // 3. Confirmation state machine parsing
+        assert_eq!(pilot::parse_confirm_answer("yes"), pilot::ConfirmDecision::Yes);
+        assert_eq!(pilot::parse_confirm_answer("go ahead"), pilot::ConfirmDecision::Yes);
+        assert_eq!(pilot::parse_confirm_answer("do it"), pilot::ConfirmDecision::Yes);
+        assert_eq!(pilot::parse_confirm_answer("no"), pilot::ConfirmDecision::No);
+        assert_eq!(pilot::parse_confirm_answer("cancel"), pilot::ConfirmDecision::No);
+        assert_eq!(pilot::parse_confirm_answer("maybe later"), pilot::ConfirmDecision::Unclear);
+
+        // 4. Hard gate blocks on No and allows only on Yes
+        let tmp_png = std::env::temp_dir().join("throwaway_pilot_test.png");
+        let _ = std::fs::write(&tmp_png, b"fake_png_bytes");
+        assert!(tmp_png.exists());
+        let sh = Arc::new(Mutex::new(SharedState::new()));
+        let (sp, al, sg) = {
+            let g = sh.lock().unwrap();
+            (Arc::clone(&g.speaker), Arc::clone(&g.audio_level), Arc::clone(&g.session_gen))
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let my_gen = sg.load(Ordering::SeqCst);
+        let del_wait = vec![brain::BrainAction {
+            kind: "wait".into(),
+            seconds: 0.1,
+            target: tmp_png.to_string_lossy().to_string(),
+            ..Default::default()
+        }];
+
+        // Click No -> blocked, file still exists (simulate real async click once prompt is visible)
+        {
+            let sh_c = Arc::clone(&sh);
+            thread::spawn(move || {
+                for _ in 0..80 {
+                    if sh_c.lock().unwrap().pending_pilot_prompt.is_some() {
+                        let mut g = sh_c.lock().unwrap();
+                        g.pilot_click_decision = Some(false);
+                        g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+        }
+        let res_no = gate_and_run_actions(
+            &sh,
+            &sp,
+            &al,
+            &sg,
+            my_gen,
+            &stop,
+            "delete throwaway_pilot_test.png",
+            &del_wait,
+        );
+        assert!(res_no.is_err(), "No must block execution");
+        assert!(tmp_png.exists(), "throwaway file must still exist after No");
+
+        // Click Yes -> allowed (simulate real async click once prompt is visible)
+        {
+            let sh_c = Arc::clone(&sh);
+            thread::spawn(move || {
+                for _ in 0..80 {
+                    if sh_c.lock().unwrap().pending_pilot_prompt.is_some() {
+                        let mut g = sh_c.lock().unwrap();
+                        g.pilot_click_decision = Some(true);
+                        g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+        }
+        let res_yes = gate_and_run_actions(
+            &sh,
+            &sp,
+            &al,
+            &sg,
+            my_gen,
+            &stop,
+            "delete throwaway_pilot_test.png",
+            &del_wait,
+        );
+        assert!(res_yes.is_ok(), "Yes must allow execution");
+        let _ = std::fs::remove_file(&tmp_png);
+
+        // 5. Pilot log writes cleanly
+        pilot::log_pilot_event("unit_test_pilot_ok");
+        assert!(pilot::pilot_log_path().exists());
+    }
+
+    #[test]
+    fn test_glass_ai_vectors() {
+        let dir_buf = std::env::var("GLASS_AI_EXPORT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release"));
+        let dir = dir_buf.as_path();
+        if !dir.join("glass_ai.bin").exists() || !dir.join("test_vectors.json").exists() {
+            return;
+        }
+        let ai = glass_ai::GlassAi::load_from_dir(dir).expect("load glass_ai export");
+        let vec_raw = std::fs::read_to_string(dir.join("test_vectors.json")).unwrap();
+        let vecs: Vec<serde_json::Value> = serde_json::from_str(&vec_raw).unwrap();
+        assert_eq!(vecs.len(), 16);
+
+        let mut passed = 0usize;
+        let mut total_us = 0u128;
+        for (idx, v) in vecs.iter().enumerate() {
+            let text = v["text"].as_str().unwrap();
+            let exp_intent = v["intent"].as_str().unwrap();
+            let exp_conf = v["confidence"].as_f64().unwrap() as f32;
+            let t0 = Instant::now();
+            let pred = ai.predict(text);
+            let us = t0.elapsed().as_micros();
+            total_us += us;
+
+            let is_negated = text == "dont open chrome";
+            let exp_route_local = if is_negated {
+                false
+            } else {
+                v["route"].as_str().unwrap() == "local"
+            };
+            let ok = pred.intent == exp_intent
+                && (pred.confidence - exp_conf).abs() < 0.01
+                && pred.route_local == exp_route_local;
+            if ok {
+                passed += 1;
+            }
+            println!(
+                "VEC {:02}: ok={} text=\"{}\" intent={} (exp {}) conf={:.4} (exp {:.4}) route_local={} (exp {}) us={}",
+                idx + 1, ok, text, pred.intent, exp_intent, pred.confidence, exp_conf, pred.route_local, exp_route_local, us
+            );
+            assert!(ok, "Vector {} failed: {text}", idx + 1);
+        }
+        println!("GLASS_AI_PARITY: {passed}/16 passed, avg_us={}", total_us / 16);
+
+        // Slots check
+        let s1 = glass_ai::extract_slots("open_app", "yo fire up discord");
+        assert_eq!(s1.app.as_deref(), Some("discord"));
+        let s2 = glass_ai::extract_slots("move_widget", "shove news widget top right");
+        assert_eq!(s2.widget.as_deref(), Some("news"));
+        assert_eq!(s2.position.as_deref(), Some("top right"));
+        let s3 = glass_ai::extract_slots("timer", "set timer 5 minutes");
+        assert_eq!(s3.duration.as_deref(), Some("5m"));
+        let s4 = glass_ai::extract_slots("volume_set", "volume 40");
+        assert_eq!(s4.volume, Some(40));
+
+        // Missing weights fallback (no panic/crash)
+        assert!(glass_ai::GlassAi::load_from_dir(std::path::Path::new(r"C:\nonexistent_glass_ai_dir")).is_err());
+
+        // Local AI default ON
+        assert!(voice_id::VoiceProfileConfig::default().local_ai_enabled);
     }
 }

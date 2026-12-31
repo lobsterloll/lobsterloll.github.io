@@ -1,26 +1,101 @@
 use crate::brain::BrainAction;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::POINT as WinPOINT;
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
-    SetForegroundWindow, ShowWindow,
+    EnumWindows, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, RealChildWindowFromPoint,
+    SW_RESTORE, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
+
+struct CursorTelemetry {
+    active: bool,
+    x: i32,
+    y: i32,
+    click_at: Option<Instant>,
+    last_action_at: Option<Instant>,
+}
+
+static CURSOR_TELEMETRY: OnceLock<Mutex<CursorTelemetry>> = OnceLock::new();
+
+fn cursor_lock() -> &'static Mutex<CursorTelemetry> {
+    CURSOR_TELEMETRY.get_or_init(|| {
+        Mutex::new(CursorTelemetry {
+            active: false,
+            x: 0,
+            y: 0,
+            click_at: None,
+            last_action_at: None,
+        })
+    })
+}
+
+pub fn report_cursor_active(x: i32, y: i32, clicked: bool) {
+    let mut g = cursor_lock().lock().unwrap();
+    g.active = true;
+    g.x = x;
+    g.y = y;
+    g.last_action_at = Some(Instant::now());
+    if clicked {
+        g.click_at = Some(Instant::now());
+    }
+}
+
+pub fn report_cursor_at_current(clicked: bool) {
+    let mut pt: POINT = unsafe { std::mem::zeroed() };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        report_cursor_active(pt.x, pt.y, clicked);
+    }
+}
+
+pub fn report_cursor_done() {
+    let mut g = cursor_lock().lock().unwrap();
+    g.active = false;
+    g.last_action_at = Some(Instant::now());
+}
+
+pub fn get_cursor_telemetry() -> (bool, i32, i32, f32) {
+    let g = cursor_lock().lock().unwrap();
+    let lingering = g
+        .last_action_at
+        .map(|t| t.elapsed() < Duration::from_secs_f32(1.5))
+        .unwrap_or(false);
+    let click_age = g
+        .click_at
+        .map(|t| t.elapsed().as_secs_f32())
+        .unwrap_or(99.0);
+    (g.active || lingering, g.x, g.y, click_age)
+}
+
+pub fn clear_cursor_telemetry_for_test() {
+    let mut g = cursor_lock().lock().unwrap();
+    g.active = false;
+    g.last_action_at = None;
+    g.click_at = None;
+}
 
 const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
@@ -80,19 +155,112 @@ fn send_mouse(flags: u32, dx: i32, dy: i32, mouse_data: u32) {
     }
 }
 
-fn send_mouse_abs(x: i32, y: i32) {
-    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2) };
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2) };
-    let ax = ((x - vx) * 65535) / (vw - 1);
-    let ay = ((y - vy) * 65535) / (vh - 1);
-    send_mouse(
-        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ax,
-        ay,
-        0,
-    );
+fn log_delivery(line: &str) {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join("glass_assistant_rust_agy");
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("cursor.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let now = chrono::Local::now().format("%H:%M:%S");
+        let _ = writeln!(f, "[{now}] {line}");
+    }
+}
+
+pub fn report_cursor_at_virtual_or_center(clicked: bool) {
+    let (has_pos, vx, vy) = {
+        let g = cursor_lock().lock().unwrap();
+        (g.last_action_at.is_some(), g.x, g.y)
+    };
+    if has_pos {
+        report_cursor_active(vx, vy, clicked);
+    } else {
+        let sw = unsafe { GetSystemMetrics(0).max(640) };
+        let sh = unsafe { GetSystemMetrics(1).max(480) };
+        report_cursor_active(sw / 2, sh / 2, clicked);
+    }
+}
+
+fn find_target_window_at(px: i32, py: i32) -> Option<HWND> {
+    unsafe {
+        let mut hwnd = WindowFromPoint(POINT { x: px, y: py });
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut cls = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if clen > 0 {
+            let cname = String::from_utf16_lossy(&cls[..clen as usize]);
+            if cname == "GlassAssistantRustOverlay" {
+                return None;
+            }
+        }
+        for _ in 0..4 {
+            let mut cpt = POINT { x: px, y: py };
+            ScreenToClient(hwnd, &mut cpt);
+            let child = RealChildWindowFromPoint(hwnd, cpt);
+            if child.is_null() || child == hwnd {
+                break;
+            }
+            hwnd = child;
+        }
+        Some(hwnd)
+    }
+}
+
+fn try_uia_invoke_at(px: i32, py: i32) -> Option<&'static str> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+        let elem = uia.ElementFromPoint(WinPOINT { x: px, y: py }).ok()?;
+        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if pat.Invoke().is_ok() {
+                return Some("UIA:Invoke");
+            }
+        }
+        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if pat.Toggle().is_ok() {
+                return Some("UIA:Toggle");
+            }
+        }
+        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            if pat.Select().is_ok() {
+                return Some("UIA:Select");
+            }
+        }
+        let _ = elem.SetFocus();
+        None
+    }
+}
+
+fn deliver_mouse_message_at(
+    px: i32,
+    py: i32,
+    double_click: bool,
+    right_click: bool,
+) -> Result<&'static str, String> {
+    let Some(target) = find_target_window_at(px, py) else {
+        return Err("no target window at point".to_string());
+    };
+    let mut pt = POINT { x: px, y: py };
+    unsafe {
+        ScreenToClient(target, &mut pt);
+    }
+    let lp = (((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize);
+    unsafe {
+        PostMessageW(target, WM_MOUSEMOVE, 0, lp);
+        if right_click {
+            PostMessageW(target, WM_RBUTTONDOWN, 0x0002, lp);
+            PostMessageW(target, WM_RBUTTONUP, 0, lp);
+        } else {
+            PostMessageW(target, WM_LBUTTONDOWN, 0x0001, lp);
+            PostMessageW(target, WM_LBUTTONUP, 0, lp);
+            if double_click {
+                PostMessageW(target, WM_LBUTTONDBLCLK, 0x0001, lp);
+                PostMessageW(target, WM_LBUTTONUP, 0, lp);
+            }
+        }
+    }
+    Ok("Message:PostMessageW")
 }
 
 fn sleep_interruptible(secs: f32, cancel: Option<&AtomicBool>) {
@@ -253,6 +421,7 @@ pub fn press_keys(keys: &str, hold_seconds: f32, cancel: Option<&AtomicBool>) ->
 }
 
 pub fn type_text(text: &str, press_enter: bool) -> String {
+    report_cursor_at_virtual_or_center(false);
     for unit in text.encode_utf16() {
         let down = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -290,6 +459,7 @@ pub fn type_text(text: &str, press_enter: bool) -> String {
 }
 
 pub fn steer_camera(yaw_degrees: f32, pitch_degrees: f32) -> String {
+    report_cursor_at_current(false);
     let total_dx = (yaw_degrees * 6.67).round() as i32;
     let total_dy = (-pitch_degrees * 6.67).round() as i32;
     let steps = 10;
@@ -315,33 +485,41 @@ pub fn click_at(
     y_1000: i32,
     double_click: bool,
     right_click: bool,
-    hold_seconds: f32,
-    cancel: Option<&AtomicBool>,
+    _hold_seconds: f32,
+    _cancel: Option<&AtomicBool>,
 ) -> String {
-    if x_1000 >= 0 && y_1000 >= 0 {
+    let (px, py) = if x_1000 >= 0 && y_1000 >= 0 {
         let sw = unsafe { GetSystemMetrics(0).max(1) };
         let sh = unsafe { GetSystemMetrics(1).max(1) };
-        let px = ((x_1000.clamp(0, 1000) as i64 * sw as i64) / 1000) as i32;
-        let py = ((y_1000.clamp(0, 1000) as i64 * sh as i64) / 1000) as i32;
-        send_mouse_abs(px, py);
-        thread::sleep(Duration::from_millis(40));
-    }
-    let (down_f, up_f) = if right_click {
-        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+        (
+            ((x_1000.clamp(0, 1000) as i64 * sw as i64) / 1000) as i32,
+            ((y_1000.clamp(0, 1000) as i64 * sh as i64) / 1000) as i32,
+        )
     } else {
-        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        let (_, vx, vy, _) = get_cursor_telemetry();
+        (vx, vy)
     };
-    let dur = hold_seconds.clamp(0.05, 20.0);
-    let clicks = if double_click { 2 } else { 1 };
-    for i in 0..clicks {
-        send_mouse(down_f, 0, 0, 0);
-        sleep_interruptible(dur, cancel);
-        send_mouse(up_f, 0, 0, 0);
-        if i + 1 < clicks {
-            thread::sleep(Duration::from_millis(60));
+    report_cursor_active(px, py, true);
+    thread::sleep(Duration::from_millis(45));
+
+    if !right_click && !double_click {
+        if let Some(method) = try_uia_invoke_at(px, py) {
+            log_delivery(&format!("click_delivery method={method} x={px} y={py}"));
+            return format!("Clicked via {method}");
         }
     }
-    "Clicked".to_string()
+    match deliver_mouse_message_at(px, py, double_click, right_click) {
+        Ok(method) => {
+            log_delivery(&format!("click_delivery method={method} x={px} y={py}"));
+            format!("Clicked via {method}")
+        }
+        Err(reason) => {
+            log_delivery(&format!(
+                "click_delivery method=Unavailable x={px} y={py} reason={reason}"
+            ));
+            "That control requires the physical mouse; your cursor was left untouched.".to_string()
+        }
+    }
 }
 
 pub fn drag_mouse(x_1000: i32, y_1000: i32, to_x_1000: i32, to_y_1000: i32, right_click: bool) -> String {
@@ -351,22 +529,40 @@ pub fn drag_mouse(x_1000: i32, y_1000: i32, to_x_1000: i32, to_y_1000: i32, righ
     let y0 = ((y_1000.clamp(0, 1000) as i64 * sh as i64) / 1000) as i32;
     let x1 = ((to_x_1000.clamp(0, 1000) as i64 * sw as i64) / 1000) as i32;
     let y1 = ((to_y_1000.clamp(0, 1000) as i64 * sh as i64) / 1000) as i32;
-    let (down_f, up_f) = if right_click {
-        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-    } else {
-        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    let Some(target) = find_target_window_at(x0, y0) else {
+        log_delivery(&format!("drag_delivery method=Unavailable x={x0} y={y0}"));
+        return "Drag target requires the physical mouse; your cursor was left untouched.".to_string();
     };
-    send_mouse_abs(x0, y0);
-    thread::sleep(Duration::from_millis(30));
-    send_mouse(down_f, 0, 0, 0);
+    let pack = |sx: i32, sy: i32| -> isize {
+        let mut pt = POINT { x: sx, y: sy };
+        unsafe {
+            ScreenToClient(target, &mut pt);
+        }
+        (((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize)
+    };
+    report_cursor_active(x0, y0, true);
+    let (down_m, up_m, mk) = if right_click {
+        (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize)
+    } else {
+        (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize)
+    };
+    unsafe {
+        PostMessageW(target, down_m, mk, pack(x0, y0));
+    }
     for i in 1..=10 {
         let cx = x0 + ((x1 - x0) * i) / 10;
         let cy = y0 + ((y1 - y0) * i) / 10;
-        send_mouse_abs(cx, cy);
-        thread::sleep(Duration::from_millis(12));
+        report_cursor_active(cx, cy, false);
+        unsafe {
+            PostMessageW(target, WM_MOUSEMOVE, mk, pack(cx, cy));
+        }
+        thread::sleep(Duration::from_millis(16));
     }
-    send_mouse(up_f, 0, 0, 0);
-    "Dragged".to_string()
+    unsafe {
+        PostMessageW(target, up_m, 0, pack(x1, y1));
+    }
+    log_delivery(&format!("drag_delivery method=Message:PostMessageW x0={x0} y0={y0} x1={x1} y1={y1}"));
+    "Dragged via Message:PostMessageW".to_string()
 }
 
 fn get_process_exe_name(pid: u32) -> String {
@@ -703,6 +899,18 @@ fn find_start_menu_lnk(query: &str) -> Option<String> {
     None
 }
 
+pub fn pause_cursor_at_action(a: &BrainAction) {
+    if a.x_1000 >= 0 && a.y_1000 >= 0 {
+        let sw = unsafe { GetSystemMetrics(0) }.max(640);
+        let sh = unsafe { GetSystemMetrics(1) }.max(480);
+        let px = ((a.x_1000.clamp(0, 1000) as f32 / 1000.0) * (sw - 1) as f32).round() as i32;
+        let py = ((a.y_1000.clamp(0, 1000) as f32 / 1000.0) * (sh - 1) as f32).round() as i32;
+        report_cursor_active(px, py, false);
+    } else {
+        report_cursor_at_virtual_or_center(false);
+    }
+}
+
 pub fn run_actions(actions: &[BrainAction], cancel: Option<&AtomicBool>) -> Vec<String> {
     let mut logs = Vec::new();
     for a in actions {
@@ -711,10 +919,19 @@ pub fn run_actions(actions: &[BrainAction], cancel: Option<&AtomicBool>) -> Vec<
             break;
         }
         let log = match a.kind.to_lowercase().as_str() {
-            "open" => open_target_detailed(&a.target).1,
+            "open" => {
+                report_cursor_at_virtual_or_center(false);
+                open_target_detailed(&a.target).1
+            }
             "type" => type_text(&a.text, a.press_enter),
-            "keys" => press_keys(&a.keys.join("+"), a.hold_seconds, cancel),
-            "hold_start" => hold_start(&a.keys.join("+"), &a.mouse),
+            "keys" => {
+                report_cursor_at_virtual_or_center(false);
+                press_keys(&a.keys.join("+"), a.hold_seconds, cancel)
+            }
+            "hold_start" => {
+                report_cursor_at_virtual_or_center(false);
+                hold_start(&a.keys.join("+"), &a.mouse)
+            }
             "hold_stop" | "release_holds" => release_all_holds(),
             "click" => click_at(
                 a.x_1000,
@@ -727,8 +944,17 @@ pub fn run_actions(actions: &[BrainAction], cancel: Option<&AtomicBool>) -> Vec<
             "drag" => drag_mouse(a.x_1000, a.y_1000, a.to_x_1000, a.to_y_1000, a.right_click),
             "camera" => steer_camera(a.yaw_degrees, a.pitch_degrees),
             "scroll" => {
-                let amt = a.amount.max(1) * 120 * if a.direction == "up" { 1 } else { -1 };
-                send_mouse(MOUSEEVENTF_WHEEL, 0, 0, amt as u32);
+                report_cursor_at_virtual_or_center(false);
+                let (_, vx, vy, _) = get_cursor_telemetry();
+                let delta = (a.amount.max(1) * 120 * if a.direction == "up" { 1 } else { -1 }) as i16;
+                if let Some(target) = find_target_window_at(vx, vy) {
+                    let wp = ((delta as u16) as usize) << 16;
+                    let lp = (((vy as i16 as u16) as isize) << 16) | ((vx as i16 as u16) as isize);
+                    unsafe {
+                        PostMessageW(target, WM_MOUSEWHEEL, wp, lp);
+                    }
+                    log_delivery(&format!("scroll_delivery method=Message:PostMessageW x={vx} y={vy}"));
+                }
                 "Scrolled".to_string()
             }
             "wait" => {
@@ -739,5 +965,6 @@ pub fn run_actions(actions: &[BrainAction], cancel: Option<&AtomicBool>) -> Vec<
         };
         logs.push(log);
     }
+    report_cursor_done();
     logs
 }

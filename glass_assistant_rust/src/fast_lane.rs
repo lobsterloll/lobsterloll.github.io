@@ -39,6 +39,9 @@ pub enum FastOutcome {
     WeatherPreview(String),
     WeatherIntensity(f32),
     ScreenshotVisibility(bool),
+    AssistantCursor(bool),
+    PilotSafety(bool),
+    CursorPreview,
     ClearMath,
     StopImmediate,
 }
@@ -625,6 +628,38 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
         "show in screenshots" | "visible in screenshots" | "show overlay in screenshots"
     ) {
         return Some(FastOutcome::ScreenshotVisibility(false));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "show cursor" | "preview cursor" | "show golden cursor" | "test cursor"
+    ) {
+        return Some(FastOutcome::CursorPreview);
+    }
+    if matches!(
+        cleaned.as_str(),
+        "cursor on" | "turn on cursor" | "enable cursor" | "assistant cursor on"
+    ) {
+        return Some(FastOutcome::AssistantCursor(true));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "cursor off" | "turn off cursor" | "disable cursor" | "hide cursor" | "assistant cursor off"
+    ) {
+        return Some(FastOutcome::AssistantCursor(false));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "pilot safety on" | "turn on pilot safety" | "enable pilot safety"
+    ) {
+        return Some(FastOutcome::PilotSafety(true));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "pilot safety off" | "turn off pilot safety" | "disable pilot safety"
+    ) {
+        return Some(FastOutcome::PilotSafety(false));
     }
 
     if matches!(

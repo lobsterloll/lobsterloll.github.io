@@ -284,6 +284,10 @@ const RESPONSE_SCHEMA_JSON: &str = r#"{
       "type": "boolean",
       "description": "True when user asks to clear math drawing from screen."
     },
+    "cursor_enabled": {
+      "type": ["boolean", "null"],
+      "description": "Set true/false only when user asks to turn the assistant's golden cursor on or off."
+    },
     "stay_awake": {
       "type": "boolean",
       "description": "True when the user likely needs more help (task partly done, error happened, mid-workflow like drawing/editing/coding/homework, or natural follow-up). False when the user wants to be left undisturbed (e.g. play the movie, resume video, play music, start game, bye/thanks) or is clearly done."
@@ -551,6 +555,8 @@ pub struct BrainReply {
     #[serde(default)]
     pub clear_math: bool,
     #[serde(default)]
+    pub cursor_enabled: Option<bool>,
+    #[serde(default)]
     pub stay_awake: bool,
     #[serde(default)]
     pub stay_awake_reason: String,
@@ -596,6 +602,7 @@ impl Default for BrainReply {
             weather_effects: String::new(),
             math_steps: Vec::new(),
             clear_math: false,
+            cursor_enabled: None,
             stay_awake: false,
             stay_awake_reason: String::new(),
             used_screen: false,
