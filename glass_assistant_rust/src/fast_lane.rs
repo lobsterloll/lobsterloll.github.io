@@ -41,6 +41,8 @@ pub enum FastOutcome {
     ScreenshotVisibility(bool),
     AssistantCursor(bool),
     PilotSafety(bool),
+    PhoneCompanion(bool),
+    UnpairPhone,
     CursorPreview,
     ClearMath,
     ClipboardInspect { rewrite: bool },
@@ -665,6 +667,25 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
         "pilot safety off" | "turn off pilot safety" | "disable pilot safety"
     ) {
         return Some(FastOutcome::PilotSafety(false));
+    }
+
+    if matches!(
+        cleaned.as_str(),
+        "phone companion on" | "enable phone companion" | "turn on phone companion" | "turn phone companion on"
+    ) {
+        return Some(FastOutcome::PhoneCompanion(true));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "phone companion off" | "disable phone companion" | "turn off phone companion" | "turn phone companion off"
+    ) {
+        return Some(FastOutcome::PhoneCompanion(false));
+    }
+    if matches!(
+        cleaned.as_str(),
+        "unpair phone" | "forget phone" | "disconnect phone" | "unpair my phone"
+    ) {
+        return Some(FastOutcome::UnpairPhone);
     }
 
     if matches!(

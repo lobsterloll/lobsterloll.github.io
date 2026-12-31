@@ -264,12 +264,29 @@ impl GlassAi {
         let negated = no_apos
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|w| NEG.contains(&w));
+        let compound_open_close = matches!(intent.as_str(), "open_app" | "close_app")
+            && is_compound_command(text);
         Prediction {
-            route_local: confidence >= self.threshold && intent != "ask_gemini" && !negated,
+            route_local: confidence >= self.threshold
+                && intent != "ask_gemini"
+                && !negated
+                && !compound_open_close,
             intent,
             confidence,
         }
     }
+}
+
+pub fn is_compound_command(text: &str) -> bool {
+    let low = format!(" {} ", text.to_lowercase());
+    for kw in [
+        " and ", " then ", ". ", ", ", " inside ", " search ", " click ", " type ", " scroll ",
+    ] {
+        if low.contains(kw) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn extract_slots(intent: &str, text: &str) -> LocalSlots {

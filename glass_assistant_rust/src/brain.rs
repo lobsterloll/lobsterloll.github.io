@@ -330,6 +330,7 @@ Camera, Vision, Pointing & Highlighting:
   - When the user says "highlight this in <color>" or "make this glow <color>", set "highlight_add" to a JSON string '{"label":"<obj>","box_1000":[x0,y0,x1,y1],"color_rgb":[r,g,b]}'. When they say "clear highlight" or "remove highlight", set "highlight_clear" to "all".
 
 Multi-step tasks & Screen Vision:
+- For browser/YouTube search or opening web pages in an open browser: prefer `{"type":"open","target":"https://www.youtube.com/results?search_query=..."}` (or the exact URL) instead of clicking tiny search bars.
 - When `Current live screen: @screen_N.jpg` or `Current live camera frame: @cam_frame.jpg` is provided, the user's request IS permission. NEVER claim you lack permission or cannot see the screen — call `read_file` on that exact filename (e.g. `screen_1.jpg` or `cam_frame.jpg`) in your working directory to inspect the image pixels before answering. Only if `[ScreenVision: OFF]` is shown, tell them screen vision is turned off.
 - Batch safe local sequences in one 'actions' array (e.g. click + type, or hold_start/keys + wait + release) instead of doing 1 tiny tap per turn.
 - If the task needs another step after these actions run, set "done": false and keep "goal_plan" concise. Set "done": true when finished or when no further action is needed.

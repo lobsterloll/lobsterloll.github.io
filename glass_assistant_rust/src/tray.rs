@@ -30,6 +30,7 @@ pub const ID_TRAY_SCREENSHOT: usize = 1010;
 pub const ID_TRAY_CURSOR: usize = 1011;
 pub const ID_TRAY_PILOT: usize = 1012;
 pub const ID_TRAY_LOCAL_AI: usize = 1013;
+pub const ID_TRAY_PHONE: usize = 1014;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -146,6 +147,7 @@ impl TrayIcon {
         cursor_on: bool,
         pilot_on: bool,
         local_ai_on: bool,
+        phone_on: bool,
     ) {
         unsafe {
             let hmenu = CreatePopupMenu();
@@ -183,6 +185,11 @@ impl TrayIcon {
                     ID_TRAY_LOCAL_AI,
                     "Local AI",
                     MF_STRING | if local_ai_on { MF_CHECKED } else { MF_UNCHECKED },
+                ),
+                (
+                    ID_TRAY_PHONE,
+                    "Phone companion",
+                    MF_STRING | if phone_on { MF_CHECKED } else { MF_UNCHECKED },
                 ),
                 (ID_TRAY_STOP, "Stop Current Task (Esc)", MF_STRING),
             ] {

@@ -7,14 +7,19 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT as WinPOINT;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId,
-    UIA_TogglePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::core::VARIANT;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC, ScreenToClient};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -25,10 +30,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, RealChildWindowFromPoint,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, RealChildWindowFromPoint, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
 
 struct CursorTelemetry {
@@ -207,29 +214,229 @@ fn find_target_window_at(px: i32, py: i32) -> Option<HWND> {
     }
 }
 
-fn try_uia_invoke_at(px: i32, py: i32) -> Option<&'static str> {
+fn window_class(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), 127) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn uia_extract_url(elem: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        if let Ok(vp) = elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if let Ok(bstr) = vp.CurrentValue() {
+                let s = bstr.to_string();
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+enum UiaHit {
+    Invoked(&'static str),
+    Url(String),
+}
+
+fn try_uia_invoke_or_url_at(px: i32, py: i32) -> Option<UiaHit> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
-        let elem = uia.ElementFromPoint(WinPOINT { x: px, y: py }).ok()?;
-        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            if pat.Invoke().is_ok() {
-                return Some("UIA:Invoke");
+
+        // 1. ElementFromPoint + ancestor walk (depth 0..=5) — only real interactive controls, never blank container divs
+        if let Ok(mut cur) = uia.ElementFromPoint(WinPOINT { x: px, y: py }) {
+            let walker = uia.ControlViewWalker().ok();
+            for depth in 0..=5 {
+                let name = cur.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let cls = cur.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                let ctype = cur.CurrentControlType().ok();
+                let is_link = ctype == Some(UIA_HyperlinkControlTypeId);
+                let is_real_ctrl = is_link
+                    || matches!(
+                        ctype,
+                        Some(t) if t == UIA_ButtonControlTypeId
+                            || t == UIA_MenuItemControlTypeId
+                            || t == UIA_TabItemControlTypeId
+                            || t == UIA_ListItemControlTypeId
+                            || t == UIA_CheckBoxControlTypeId
+                            || t == UIA_RadioButtonControlTypeId
+                    )
+                    || (!name.trim().is_empty() && !cls.contains("ytd-item-section-renderer"));
+
+                if is_link {
+                    if let Some(url) = uia_extract_url(&cur) {
+                        log_delivery(&format!("uia_hit depth={depth} method=UIA:URL url=\"{}\"", url.chars().take(80).collect::<String>()));
+                        return Some(UiaHit::Url(url));
+                    }
+                }
+                if is_real_ctrl {
+                    if let Ok(pat) = cur.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                        if pat.Invoke().is_ok() {
+                            log_delivery(&format!("uia_hit depth={depth} method=UIA:Invoke class=\"{cls}\" name=\"{}\"", name.chars().take(60).collect::<String>()));
+                            return Some(UiaHit::Invoked("UIA:Invoke"));
+                        }
+                    }
+                }
+                if depth == 0 {
+                    if let Ok(pat) = cur.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                        if pat.Toggle().is_ok() {
+                            log_delivery(&format!("uia_hit depth={depth} method=UIA:Toggle class=\"{cls}\""));
+                            return Some(UiaHit::Invoked("UIA:Toggle"));
+                        }
+                    }
+                    if let Ok(pat) = cur.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                        if pat.Select().is_ok() {
+                            log_delivery(&format!("uia_hit depth={depth} method=UIA:Select class=\"{cls}\""));
+                            return Some(UiaHit::Invoked("UIA:Select"));
+                        }
+                    }
+                }
+                let Some(ref w) = walker else { break };
+                let Ok(parent) = w.GetParentElement(&cur) else { break };
+                cur = parent;
             }
         }
-        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-            if pat.Toggle().is_ok() {
-                return Some("UIA:Toggle");
+
+        // 2. Descendant Hyperlink BoundingRectangle search under root window at (px, py)
+        let mut root = WindowFromPoint(POINT { x: px, y: py });
+        if !root.is_null() {
+            if let Ok(root_el) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(root as _)) {
+                let cond_val = VARIANT::from(UIA_HyperlinkControlTypeId.0 as i32);
+                if let Ok(cond) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &cond_val) {
+                    if let Ok(arr) = root_el.FindAll(TreeScope_Descendants, &cond) {
+                        let len = arr.Length().unwrap_or(0).min(200);
+                        let mut best_area = i64::MAX;
+                        let mut best_el: Option<IUIAutomationElement> = None;
+                        for i in 0..len {
+                            if let Ok(el) = arr.GetElement(i) {
+                                if let Ok(r) = el.CurrentBoundingRectangle() {
+                                    if px >= r.left && px <= r.right && py >= r.top && py <= r.bottom && r.right > r.left && r.bottom > r.top {
+                                        let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+                                        if area < best_area {
+                                            best_area = area;
+                                            best_el = Some(el);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(el) = best_el {
+                            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                            if let Some(url) = uia_extract_url(&el) {
+                                log_delivery(&format!("uia_rect_hit method=UIA:URL name=\"{}\" url=\"{}\"", name.chars().take(40).collect::<String>(), url.chars().take(80).collect::<String>()));
+                                return Some(UiaHit::Url(url));
+                            }
+                            if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                                if pat.Invoke().is_ok() {
+                                    log_delivery(&format!("uia_rect_hit method=UIA:Invoke name=\"{}\"", name.chars().take(60).collect::<String>()));
+                                    return Some(UiaHit::Invoked("UIA:Invoke"));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
-            if pat.Select().is_ok() {
-                return Some("UIA:Select");
-            }
-        }
-        let _ = elem.SetFocus();
+        let _ = &mut root;
         None
     }
+}
+
+pub fn navigate_browser_url(url: &str, cancel: Option<&AtomicBool>) -> (bool, String) {
+    let pre = capture_ui_state_sig();
+    let focused = find_and_focus_window("opera")
+        .or_else(|| find_and_focus_window("chrome"))
+        .or_else(|| find_and_focus_window("edge"));
+    if focused.is_none() {
+        let _ = open_target_detailed(url);
+        let (ch, fg) = wait_for_ui_change(&pre, 3000, cancel);
+        log_delivery(&format!("url_nav method=ShellExecute url=\"{}\" changed={ch} fg=\"{fg}\"", url.chars().take(80).collect::<String>()));
+        return (ch, format!("Opened URL ({fg})"));
+    }
+    sleep_interruptible(0.12, cancel);
+    let _ = press_keys("ctrl+l", 0.05, cancel);
+    sleep_interruptible(0.12, cancel);
+    let _ = type_text(url, true);
+    let (ch, fg) = wait_for_ui_change(&pre, 3000, cancel);
+    log_delivery(&format!("url_nav method=URL:CtrlL url=\"{}\" changed={ch} fg=\"{fg}\"", url.chars().take(80).collect::<String>()));
+    (ch, format!("Navigated to URL -> {fg}"))
+}
+
+fn window_title(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 255) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn sample_pixel_hash(cx: i32, cy: i32) -> u64 {
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return 0;
+        }
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (dx, dy) in [(0, 0), (-14, 0), (14, 0), (0, -14), (0, 14)] {
+            let p = GetPixel(hdc, (cx + dx).max(0), (cy + dy).max(0));
+            h = h.rotate_left(13) ^ (p as u64);
+        }
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        h
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UiStateSig {
+    pub fg_hwnd: isize,
+    pub fg_title: String,
+    pub screen_hash: u64,
+}
+
+pub fn capture_ui_state_sig() -> UiStateSig {
+    let fg = unsafe { GetForegroundWindow() };
+    let sw = unsafe { GetSystemMetrics(0).max(640) };
+    let sh = unsafe { GetSystemMetrics(1).max(480) };
+    let mut h = sample_pixel_hash(sw / 2, sh / 2);
+    h ^= sample_pixel_hash(sw / 4, sh / 4).rotate_left(7);
+    h ^= sample_pixel_hash((sw * 3) / 4, (sh * 3) / 4).rotate_left(19);
+    UiStateSig {
+        fg_hwnd: fg as isize,
+        fg_title: window_title(fg),
+        screen_hash: h,
+    }
+}
+
+pub fn wait_for_ui_change(before: &UiStateSig, max_wait_ms: u64, cancel: Option<&AtomicBool>) -> (bool, String) {
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    while Instant::now() < deadline {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return (false, "cancelled".to_string());
+        }
+        let cur = capture_ui_state_sig();
+        if cur.fg_hwnd != before.fg_hwnd
+            || cur.fg_title != before.fg_title
+            || cur.screen_hash != before.screen_hash
+        {
+            return (true, cur.fg_title);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let cur = capture_ui_state_sig();
+    (false, cur.fg_title)
 }
 
 fn deliver_mouse_message_at(
@@ -237,30 +444,49 @@ fn deliver_mouse_message_at(
     py: i32,
     double_click: bool,
     right_click: bool,
-) -> Result<&'static str, String> {
+    use_send_timeout: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(&'static str, String, String), String> {
     let Some(target) = find_target_window_at(px, py) else {
         return Err("no target window at point".to_string());
     };
+    let tgt_title = window_title(target);
+    let tgt_class = window_class(target);
     let mut pt = POINT { x: px, y: py };
     unsafe {
         ScreenToClient(target, &mut pt);
     }
     let lp = (((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize);
-    unsafe {
-        PostMessageW(target, WM_MOUSEMOVE, 0, lp);
-        if right_click {
-            PostMessageW(target, WM_RBUTTONDOWN, 0x0002, lp);
-            PostMessageW(target, WM_RBUTTONUP, 0, lp);
+    let dispatch = |msg: u32, wp: usize| unsafe {
+        if use_send_timeout {
+            let mut res: usize = 0;
+            SendMessageTimeoutW(target, msg, wp, lp, SMTO_ABORTIFHUNG, 600, &mut res);
         } else {
-            PostMessageW(target, WM_LBUTTONDOWN, 0x0001, lp);
-            PostMessageW(target, WM_LBUTTONUP, 0, lp);
-            if double_click {
-                PostMessageW(target, WM_LBUTTONDBLCLK, 0x0001, lp);
-                PostMessageW(target, WM_LBUTTONUP, 0, lp);
-            }
+            PostMessageW(target, msg, wp, lp);
+        }
+    };
+    dispatch(WM_MOUSEMOVE, 0);
+    sleep_interruptible(0.09, cancel);
+    if right_click {
+        dispatch(WM_RBUTTONDOWN, 0x0002);
+        sleep_interruptible(0.10, cancel);
+        dispatch(WM_RBUTTONUP, 0);
+    } else {
+        dispatch(WM_LBUTTONDOWN, 0x0001);
+        sleep_interruptible(0.10, cancel);
+        dispatch(WM_LBUTTONUP, 0);
+        if double_click {
+            sleep_interruptible(0.06, cancel);
+            dispatch(WM_LBUTTONDBLCLK, 0x0001);
+            sleep_interruptible(0.09, cancel);
+            dispatch(WM_LBUTTONUP, 0);
         }
     }
-    Ok("Message:PostMessageW")
+    Ok((
+        if use_send_timeout { "Message:SendMessageTimeoutW" } else { "Message:PostMessageW" },
+        tgt_title,
+        tgt_class,
+    ))
 }
 
 fn sleep_interruptible(secs: f32, cancel: Option<&AtomicBool>) {
@@ -499,18 +725,85 @@ pub fn click_at(
         let (_, vx, vy, _) = get_cursor_telemetry();
         (vx, vy)
     };
+    report_cursor_active(px, py, false);
+    sleep_interruptible(0.28, _cancel);
+    let fg_before = window_title(unsafe { GetForegroundWindow() });
+    let fg_hwnd_before = unsafe { GetForegroundWindow() } as isize;
+    let hash_before = sample_pixel_hash(px, py);
     report_cursor_active(px, py, true);
-    thread::sleep(Duration::from_millis(45));
 
     if !right_click && !double_click {
-        if let Some(method) = try_uia_invoke_at(px, py) {
-            log_delivery(&format!("click_delivery method={method} x={px} y={py}"));
-            return format!("Clicked via {method}");
+        match try_uia_invoke_or_url_at(px, py) {
+            Some(UiaHit::Invoked(method)) => {
+                sleep_interruptible(0.15, _cancel);
+                let fg_after_hwnd = unsafe { GetForegroundWindow() } as isize;
+                let fg_after = window_title(unsafe { GetForegroundWindow() });
+                let changed = fg_after_hwnd != fg_hwnd_before || sample_pixel_hash(px, py) != hash_before || fg_after != fg_before;
+                log_delivery(&format!(
+                    "click_delivery method={method} x={px} y={py} fg_before=\"{fg_before}\" fg_after=\"{fg_after}\" changed={changed}"
+                ));
+                if changed {
+                    return format!("Clicked via {method}");
+                }
+            }
+            Some(UiaHit::Url(url)) => {
+                let (ch, msg) = navigate_browser_url(&url, _cancel);
+                if ch {
+                    return format!("Opened link via URL ({msg})");
+                }
+            }
+            None => {}
         }
     }
-    match deliver_mouse_message_at(px, py, double_click, right_click) {
-        Ok(method) => {
-            log_delivery(&format!("click_delivery method={method} x={px} y={py}"));
+    match deliver_mouse_message_at(px, py, double_click, right_click, false, _cancel) {
+        Ok((method, tgt_title, tgt_class)) => {
+            sleep_interruptible(0.12, _cancel);
+            let fg_after_hwnd = unsafe { GetForegroundWindow() } as isize;
+            let fg_after = window_title(unsafe { GetForegroundWindow() });
+            let changed = fg_after_hwnd != fg_hwnd_before || sample_pixel_hash(px, py) != hash_before;
+            log_delivery(&format!(
+                "click_delivery method={method} x={px} y={py} class=\"{tgt_class}\" target=\"{tgt_title}\" fg_before=\"{fg_before}\" fg_after=\"{fg_after}\" changed={changed}"
+            ));
+            if !changed {
+                if let Ok((m2, t2, c2)) = deliver_mouse_message_at(px, py, double_click, right_click, true, _cancel) {
+                    sleep_interruptible(0.12, _cancel);
+                    let fg_after2 = window_title(unsafe { GetForegroundWindow() });
+                    let ch2 = (unsafe { GetForegroundWindow() } as isize) != fg_hwnd_before
+                        || sample_pixel_hash(px, py) != hash_before;
+                    log_delivery(&format!(
+                        "click_delivery_fallback method={m2} x={px} y={py} class=\"{c2}\" target=\"{t2}\" fg_after=\"{fg_after2}\" changed={ch2}"
+                    ));
+                    if !ch2 {
+                        let is_chromium = c2.contains("Chrome") || t2.contains("Chrome Legacy");
+                        if is_chromium {
+                            // Keyboard fallback: focus UIA element at (px, py) + Enter
+                            let pre_kb = capture_ui_state_sig();
+                            let mut kb_sent = false;
+                            unsafe {
+                                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                                if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) {
+                                    if let Ok(el) = uia.ElementFromPoint(WinPOINT { x: px, y: py }) {
+                                        if el.SetFocus().is_ok() {
+                                            kb_sent = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if kb_sent {
+                                let _ = press_keys("enter", 0.05, _cancel);
+                                let (ch_kb, fg_kb) = wait_for_ui_change(&pre_kb, 1200, _cancel);
+                                log_delivery(&format!("click_delivery_fallback method=Keyboard:FocusEnter x={px} y={py} changed={ch_kb} fg=\"{fg_kb}\""));
+                                if ch_kb {
+                                    return format!("Clicked via Keyboard:FocusEnter ({fg_kb})");
+                                }
+                            }
+                            return format!("Unavailable: Chromium/Opera GX ignored UIA, message, and Focus+Enter at ({px}, {py}); physical cursor untouched.");
+                        }
+                        return format!("Clicked at ({px}, {py}) via {m2}, but no visible change occurred.");
+                    }
+                    return format!("Clicked via {m2}");
+                }
+            }
             format!("Clicked via {method}")
         }
         Err(reason) => {
@@ -644,6 +937,75 @@ pub fn list_open_windows_summary() -> Vec<String> {
     out
 }
 
+pub fn focus_window_verified(hwnd: HWND, label: &str) -> bool {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        for attempt in 0..3 {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                log_delivery(&format!("focus_window target=\"{label}\" attempt={attempt} ok=true method=direct"));
+                return true;
+            }
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, 1);
+                SetForegroundWindow(hwnd);
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            if GetForegroundWindow() == hwnd {
+                log_delivery(&format!("focus_window target=\"{label}\" attempt={attempt} ok=true method=AttachThreadInput"));
+                return true;
+            }
+            // Windows foreground lock bypass: brief Alt key tap unlocks SetForegroundWindow
+            let alt_down = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0x12,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let alt_up = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0x12,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(2, [alt_down, alt_up].as_ptr(), std::mem::size_of::<INPUT>() as i32);
+            SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                log_delivery(&format!("focus_window target=\"{label}\" attempt={attempt} ok=true method=AltUnlock"));
+                return true;
+            }
+            thread::sleep(Duration::from_millis(65));
+        }
+        let actual = window_title(GetForegroundWindow());
+        log_delivery(&format!("focus_window target=\"{label}\" ok=false fg_actual=\"{actual}\""));
+        false
+    }
+}
+
 fn find_and_focus_window(target: &str) -> Option<String> {
     let mut q = target.trim().to_lowercase();
     for suffix in [" app", " window", " application"] {
@@ -679,11 +1041,12 @@ fn find_and_focus_window(target: &str) -> Option<String> {
             tl.contains(&q) || (!exe.is_empty() && exe.contains(&q))
         };
         if matched {
-            unsafe {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
+            let ok = focus_window_verified(hwnd, &title);
+            if ok {
+                return Some(format!("Switched to already-open {title}"));
+            } else {
+                return Some(format!("Tried switching to {title}, but Windows kept focus on another window."));
             }
-            return Some(format!("Switched to already-open {title}"));
         }
     }
     None
@@ -692,6 +1055,12 @@ fn find_and_focus_window(target: &str) -> Option<String> {
 pub fn open_target_detailed(target: &str) -> (bool, String) {
     let lower = target.trim().to_lowercase();
     let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+    if is_url {
+        let (ok, msg) = navigate_browser_url(target.trim(), None);
+        if ok {
+            return (true, msg);
+        }
+    }
     if !is_url {
         if let Some(msg) = find_and_focus_window(target) {
             return (true, msg);
@@ -726,6 +1095,7 @@ pub fn open_target_detailed(target: &str) -> (bool, String) {
         "discord" => "discord:".into(),
         "spotify" => "spotify:".into(),
         "steam" => "steam:".into(),
+        "youtube" => "https://www.youtube.com".into(),
         _ => {
             if is_url {
                 target.trim().to_string()

@@ -25,6 +25,10 @@ pub struct VoiceProfileConfig {
     pub pilot_safety_enabled: bool,
     #[serde(default = "default_true")]
     pub local_ai_enabled: bool,
+    #[serde(default)]
+    pub phone_companion_enabled: bool,
+    #[serde(default)]
+    pub phone_paired_token: String,
 }
 
 fn default_weather_intensity() -> f32 {
@@ -60,6 +64,8 @@ impl Default for VoiceProfileConfig {
             assistant_cursor_enabled: true,
             pilot_safety_enabled: true,
             local_ai_enabled: true,
+            phone_companion_enabled: false,
+            phone_paired_token: String::new(),
         }
     }
 }

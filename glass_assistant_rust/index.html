@@ -41,12 +41,12 @@
         <p>Extract <code>GlassAssistant-Windows.zip</code> to any folder. Keep <code>ui.rhai</code>, <code>glass_ai.bin</code>, and <code>glass_ai.json</code> beside <code>glass_assistant_rust.exe</code> so programmable UI and the local AI lane work right away. A breathing golden orb appears bottom-right.</p>
       </div>
       <div class="guide-card">
-        <h3>2. Local AI, Pilot Safety &amp; Separate Cursor</h3>
-        <p>Simple commands route locally in microseconds (negated commands fall back to Gemini). Risky actions require confirmation (voice or clickable <strong>Yes</strong>/<strong>No</strong>; <code>Esc</code> stops immediately). Glass uses its own golden cursor without moving your mouse (cannot click games or elevated apps).</p>
+        <h3>2. Local AI, Pilot Safety &amp; Cursor</h3>
+        <p>Simple commands route locally in microseconds (negated commands fall back to Gemini). Risky actions require confirmation (voice or clickable <strong>Yes</strong>/<strong>No</strong>; <code>Esc</code> stops immediately). Glass uses its own golden cursor with verified window focus and URL/UIA browser fallbacks (games and elevated/admin apps require the real mouse).</p>
       </div>
       <div class="guide-card">
-        <h3>3. Clipboard, Files, Screen &amp; Camera</h3>
-        <p>Say <em>"summarize what I copied"</em>, <em>"rewrite this nicer"</em>, <em>"find my homework pdf"</em>, or <em>"summarize this file"</em>. Passwords on clipboard are never read aloud. Ask about your screen anytime, or say <em>"look at me"</em> for the camera eye.</p>
+        <h3>3. Phone Companion (Home Wi-Fi Only)</h3>
+        <p>Default OFF. Enable via tray <strong>Phone companion</strong> or say <em>"phone companion on"</em>. Scan the QR code on the pairing card (or open the <code>http://&lt;LAN-IP&gt;:8765</code> link) on your phone on the same Wi-Fi to run commands, quick controls, and Pilot Yes/No.</p>
       </div>
       <div class="guide-card">
         <h3>4. Customize &amp; Save Profiles</h3>

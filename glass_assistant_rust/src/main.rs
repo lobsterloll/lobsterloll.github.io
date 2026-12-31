@@ -6,6 +6,7 @@ mod camera;
 mod clip_files;
 mod fast_lane;
 mod glass_ai;
+mod phone_server;
 mod pilot;
 mod profiles;
 mod secretary;
@@ -287,6 +288,8 @@ struct SharedState {
     speaker: Arc<VoiceSpeaker>,
     camera: Arc<CameraManager>,
     glass_ai: Arc<Option<glass_ai::GlassAi>>,
+    phone_server: Option<phone_server::PhoneServerHandle>,
+    last_reply_text: String,
 }
 
 impl SharedState {
@@ -350,6 +353,8 @@ impl SharedState {
             speaker: Arc::new(VoiceSpeaker::new()),
             camera: Arc::new(CameraManager::new()),
             glass_ai: Arc::new(glass_ai::GlassAi::load_beside_exe()),
+            phone_server: None,
+            last_reply_text: String::new(),
         }
     }
 }
@@ -814,6 +819,155 @@ fn clear_goal_state(shared: &Arc<Mutex<SharedState>>) {
     g.unfinished_plan.clear();
 }
 
+fn sync_phone_server(shared: &Arc<Mutex<SharedState>>) {
+    let (enabled, existing_tok, already_running) = {
+        let mut g = shared.lock().unwrap();
+        let en = g.voice_profile.phone_companion_enabled;
+        if !en {
+            if let Some(mut srv) = g.phone_server.take() {
+                drop(g);
+                srv.stop();
+            }
+            return;
+        }
+        (
+            en,
+            g.voice_profile.phone_paired_token.clone(),
+            g.phone_server.is_some(),
+        )
+    };
+    if !enabled || already_running {
+        return;
+    }
+
+    let sh_status = Arc::clone(shared);
+    let sh_act = Arc::clone(shared);
+    let sh_pair = Arc::clone(shared);
+
+    let srv_res = phone_server::start_phone_server(
+        existing_tok,
+        8765,
+        move || {
+            let g = sh_status.lock().unwrap();
+            let mode = match g.mode {
+                SessionMode::Idle => "idle",
+                SessionMode::Listening => "listening",
+                SessionMode::Thinking => "thinking",
+                SessionMode::Speaking => "speaking",
+            };
+            let reply = if !g.display_text.trim().is_empty() {
+                g.display_text.clone()
+            } else {
+                g.last_reply_text.clone()
+            };
+            phone_server::PhoneStatusSnapshot {
+                mode: mode.to_string(),
+                last_reply: reply,
+                pilot_prompt: g.pending_pilot_prompt.clone(),
+            }
+        },
+        move |act| match act {
+            phone_server::PhoneAction::RunCommand(cmd) => {
+                let (new_gen, new_stop) = {
+                    let mut g = sh_act.lock().unwrap();
+                    g.stop_flag.store(true, Ordering::Relaxed);
+                    let next_gen = g.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let st = Arc::new(AtomicBool::new(false));
+                    g.stop_flag = Arc::clone(&st);
+                    g.mode = SessionMode::Thinking;
+                    g.display_text = format!("Running: {cmd}");
+                    g.text_dirty = true;
+                    g.wake_pending_cmd = Some(cmd);
+                    (next_gen, st)
+                };
+                let sh_cl = Arc::clone(&sh_act);
+                thread::spawn(move || {
+                    run_conversation_loop(
+                        sh_cl,
+                        new_gen,
+                        new_stop,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    );
+                });
+            }
+            phone_server::PhoneAction::PilotDecision(yes) => {
+                let mut g = sh_act.lock().unwrap();
+                g.pilot_click_decision = Some(yes);
+                g.pilot_wait_stop.store(true, Ordering::SeqCst);
+            }
+            phone_server::PhoneAction::ToggleOrbWrap => {
+                let is_idle = { sh_act.lock().unwrap().mode == SessionMode::Idle };
+                if is_idle {
+                    let (new_gen, new_stop) = {
+                        let mut g = sh_act.lock().unwrap();
+                        g.stop_flag.store(true, Ordering::Relaxed);
+                        let next_gen = g.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let st = Arc::new(AtomicBool::new(false));
+                        g.stop_flag = Arc::clone(&st);
+                        g.mode = SessionMode::Listening;
+                        g.display_text = "Listening...".to_string();
+                        g.text_dirty = true;
+                        (next_gen, st)
+                    };
+                    let sh_cl = Arc::clone(&sh_act);
+                    thread::spawn(move || {
+                        run_conversation_loop(
+                            sh_cl,
+                            new_gen,
+                            new_stop,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        );
+                    });
+                } else {
+                    actions::release_all_holds();
+                    actions::report_cursor_done();
+                    clear_goal_state(&sh_act);
+                    let mut g = sh_act.lock().unwrap();
+                    g.pending_pilot_prompt = None;
+                    g.pilot_status_text.clear();
+                    g.pilot_click_decision = None;
+                    g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                    g.stop_flag.store(true, Ordering::Relaxed);
+                    g.session_gen.fetch_add(1, Ordering::SeqCst);
+                    g.mode = SessionMode::Idle;
+                }
+            }
+            phone_server::PhoneAction::StopImmediate => {
+                actions::release_all_holds();
+                actions::report_cursor_done();
+                clear_goal_state(&sh_act);
+                let mut g = sh_act.lock().unwrap();
+                g.pending_pilot_prompt = None;
+                g.pilot_status_text.clear();
+                g.pilot_click_decision = None;
+                g.pilot_wait_stop.store(true, Ordering::SeqCst);
+                g.stop_flag.store(true, Ordering::Relaxed);
+                g.session_gen.fetch_add(1, Ordering::SeqCst);
+                g.display_text = "Stopped.".to_string();
+                g.text_dirty = true;
+                g.mode = SessionMode::Idle;
+            }
+        },
+        move |tok| {
+            let mut g = sh_pair.lock().unwrap();
+            g.voice_profile.phone_paired_token = tok;
+            let vp = g.voice_profile.clone();
+            drop(g);
+            if let Some(base) = profiles::get_user_data_dir() {
+                let _ = voice_id::save_voice_profile(&base, &vp);
+            }
+        },
+    );
+
+    if let Ok(srv) = srv_res {
+        shared.lock().unwrap().phone_server = Some(srv);
+    }
+}
+
 fn gate_and_run_actions(
     shared: &Arc<Mutex<SharedState>>,
     speaker: &Arc<VoiceSpeaker>,
@@ -1036,14 +1190,29 @@ fn resolve_local_ai_outcome(
     match pred.intent.as_str() {
         "open_app" => {
             let app = slots.app?;
-            Some(FastOutcome::Actions {
-                text: format!("Opening {app}."),
-                actions: vec![brain::BrainAction {
-                    kind: "open".into(),
-                    target: app,
-                    ..Default::default()
-                }],
-            })
+            let act = brain::BrainAction {
+                kind: "open".into(),
+                target: app.clone(),
+                ..Default::default()
+            };
+            if pilot::classify_risky_actions(user_text, &[act.clone()]).is_some() {
+                Some(FastOutcome::Actions {
+                    text: format!("Opening {app}."),
+                    actions: vec![act],
+                })
+            } else {
+                let (ok, detail) = actions::open_target_detailed(&app);
+                let msg = if ok {
+                    format!("{detail}.")
+                } else {
+                    format!("{detail} Would you like me to open another app instead?")
+                };
+                Some(FastOutcome::Reply {
+                    text: msg,
+                    end_conversation: false,
+                    expect_reply: true,
+                })
+            }
         }
         "close_app" => {
             let app = slots.app?;
@@ -1628,6 +1797,57 @@ fn run_conversation_loop(
                             "Pilot safety turned off."
                         };
                         (msg.to_string(), true, false, true)
+                    }
+                    FastOutcome::PhoneCompanion(on) => {
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.voice_profile.phone_companion_enabled = on;
+                            let vp = g.voice_profile.clone();
+                            drop(g);
+                            if let Some(base) = profiles::get_user_data_dir() {
+                                let _ = voice_id::save_voice_profile(&base, &vp);
+                            }
+                        }
+                        sync_phone_server(&shared);
+                        let msg = if on {
+                            let (url, code, paired) = shared
+                                .lock()
+                                .unwrap()
+                                .phone_server
+                                .as_ref()
+                                .map(|s| {
+                                    let a = s.auth.lock().unwrap();
+                                    (a.url.clone(), a.pairing_code.clone(), !a.paired_token.is_empty())
+                                })
+                                .unwrap_or_default();
+                            if paired {
+                                format!("Phone companion is on at {url}.")
+                            } else {
+                                format!("Phone companion is on. Open {url} on your phone and enter code {code}.")
+                            }
+                        } else {
+                            "Phone companion turned off.".to_string()
+                        };
+                        (msg, true, false, true)
+                    }
+                    FastOutcome::UnpairPhone => {
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.voice_profile.phone_paired_token.clear();
+                            let vp = g.voice_profile.clone();
+                            if let Some(ref srv) = g.phone_server {
+                                let mut a = srv.auth.lock().unwrap();
+                                a.paired_token.clear();
+                                a.pairing_code = phone_server::generate_6_digit_code();
+                                a.code_expires_at = Instant::now() + Duration::from_secs(300);
+                                a.show_pair_card = true;
+                            }
+                            drop(g);
+                            if let Some(base) = profiles::get_user_data_dir() {
+                                let _ = voice_id::save_voice_profile(&base, &vp);
+                            }
+                        }
+                        ("Phone unpaired. A new pairing code is ready if phone companion is on.".to_string(), true, false, true)
                     }
                     FastOutcome::CursorPreview => {
                         {
@@ -2304,6 +2524,10 @@ fn run_conversation_loop(
                     if !res.actions.is_empty() {
                         let goal_ctx = shared.lock().unwrap().active_goal.clone();
                         let combined_ctx = format!("{user_text} {goal_ctx} {reply_text}");
+                        let pre_sig = actions::capture_ui_state_sig();
+                        let needs_load_wait = res.actions.iter().any(|a| {
+                            matches!(a.kind.to_lowercase().as_str(), "open" | "click" | "keys")
+                        });
                         match gate_and_run_actions(
                             &shared,
                             &speaker,
@@ -2315,15 +2539,28 @@ fn run_conversation_loop(
                             &res.actions,
                         ) {
                             Ok(logs) => {
-                                last_step_summary = logs.join("; ");
+                                let wait_ms = if needs_load_wait { 2500 } else { 400 };
+                                let (changed, fg_after) =
+                                    actions::wait_for_ui_change(&pre_sig, wait_ms, Some(&my_stop));
+                                last_step_summary = format!(
+                                    "{} (ui_changed={} fg=\"{}\")",
+                                    logs.join("; "),
+                                    changed,
+                                    fg_after
+                                );
                                 actions_taken.extend(res.actions.clone());
                                 action_failed = last_step_summary.contains("Failed")
-                                    || last_step_summary.contains("Could not");
+                                    || last_step_summary.contains("Could not")
+                                    || last_step_summary.contains("requires the physical mouse")
+                                    || last_step_summary.contains("no visible change");
                                 let mut g = shared.lock().unwrap();
                                 if !g.active_progress.is_empty() {
                                     g.active_progress.push_str("; ");
                                 }
                                 g.active_progress.push_str(&last_step_summary);
+                                g.display_text = format!("Step {}: {}", step + 1, last_step_summary);
+                                g.last_reply_text = g.display_text.clone();
+                                g.text_dirty = true;
                             }
                             Err(msg) => {
                                 reply_text = msg;
@@ -2398,6 +2635,7 @@ fn run_conversation_loop(
                 return;
             }
             g.display_text = reply.clone();
+            g.last_reply_text = reply.clone();
             g.text_dirty = true;
             g.fade_at = Some(Instant::now() + Duration::from_millis(g.post_speech_fade_ms));
         }
@@ -5266,6 +5504,7 @@ impl OverlayState {
             self.render_file_search_card();
         }
         self.render_pilot_confirm_card();
+        self.render_phone_pair_card();
         self.render_assistant_cursor();
 
         unsafe {
@@ -5404,7 +5643,7 @@ impl OverlayState {
     }
 
     fn show_tray_menu(&self) {
-        let (mode_lbl, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on) = {
+        let (mode_lbl, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on, phone_on) = {
             let g = self.shared.lock().unwrap();
             let lbl = match g.screen_mode {
                 ScreenMode::Auto => "Auto",
@@ -5418,11 +5657,12 @@ impl OverlayState {
                 g.voice_profile.assistant_cursor_enabled,
                 g.voice_profile.pilot_safety_enabled,
                 g.voice_profile.local_ai_enabled,
+                g.voice_profile.phone_companion_enabled,
             )
         };
         let active_prof = profiles::active_profile_name();
         self.tray
-            .show_menu(mode_lbl, &active_prof, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on);
+            .show_menu(mode_lbl, &active_prof, wake_on, vis_ss, cursor_on, pilot_on, local_ai_on, phone_on);
     }
 
     fn handle_tray_command(&mut self, cmd_id: usize) {
@@ -5489,6 +5729,18 @@ impl OverlayState {
                     let _ = voice_id::save_voice_profile(&base, &vp);
                 }
                 glass_ai::log_glass_ai_event(&format!("local_ai_toggle_tray enabled={next}"));
+            }
+            tray::ID_TRAY_PHONE => {
+                {
+                    let mut g = self.shared.lock().unwrap();
+                    g.voice_profile.phone_companion_enabled = !g.voice_profile.phone_companion_enabled;
+                    let vp = g.voice_profile.clone();
+                    drop(g);
+                    if let Some(base) = profiles::get_user_data_dir() {
+                        let _ = voice_id::save_voice_profile(&base, &vp);
+                    }
+                }
+                sync_phone_server(&self.shared);
             }
             tray::ID_TRAY_STOP => self.stop_active_session(),
             tray::ID_TRAY_SAVE_PROFILE => {
@@ -6271,13 +6523,15 @@ impl OverlayState {
             AnimMode::Idle => {
                 let breathe = 0.5 + 0.5 * (self.phase * 0.75).sin();
                 let dot_i = 0.32 + 0.58 * breathe;
-                if self.cursor_alpha > 0.01 {
+                let has_pair = self.phone_pair_rects().is_some();
+                if self.cursor_alpha > 0.01 || has_pair {
                     for i in (0..self.comp_buf.len()).step_by(4) {
                         self.comp_buf[i] = ((self.dot_buf[i] as f32) * dot_i) as u8;
                         self.comp_buf[i + 1] = ((self.dot_buf[i + 1] as f32) * dot_i) as u8;
                         self.comp_buf[i + 2] = ((self.dot_buf[i + 2] as f32) * dot_i) as u8;
                         self.comp_buf[i + 3] = ((self.dot_buf[i + 3] as f32) * dot_i) as u8;
                     }
+                    self.render_phone_pair_card();
                     self.render_assistant_cursor();
                     unsafe {
                         copy_nonoverlapping(self.comp_buf.as_ptr(), self.bits, self.comp_buf.len());
@@ -6424,6 +6678,101 @@ impl OverlayState {
                 [248, 245, 236],
                 1.0,
             );
+        }
+    }
+
+    fn phone_pair_rects(&self) -> Option<(RECT, RECT)> {
+        let g = self.shared.lock().unwrap();
+        let srv = g.phone_server.as_ref()?;
+        let a = srv.auth.lock().unwrap();
+        if !a.show_pair_card || Instant::now() > a.code_expires_at {
+            return None;
+        }
+        let cw = 480;
+        let ch = 176;
+        let x = self.w - cw - 36;
+        let y = self.h - ch - 130;
+        let card = RECT {
+            left: x,
+            top: y,
+            right: x + cw,
+            bottom: y + ch,
+        };
+        let close_btn = RECT {
+            left: x + cw - 32,
+            top: y + 8,
+            right: x + cw - 8,
+            bottom: y + 32,
+        };
+        Some((card, close_btn))
+    }
+
+    fn render_phone_pair_card(&mut self) {
+        let Some((card, close_btn)) = self.phone_pair_rects() else {
+            return;
+        };
+        let (primary_url, urls_str, port, code) = {
+            let g = self.shared.lock().unwrap();
+            let Some(ref srv) = g.phone_server else { return; };
+            let a = srv.auth.lock().unwrap();
+            let joined = if a.all_urls.len() > 1 {
+                a.all_urls.join(" | ")
+            } else {
+                a.url.clone()
+            };
+            (a.url.clone(), joined, a.bind_port, a.pairing_code.clone())
+        };
+        let glow_rgb = self.cfg.glow_rgb;
+        NewsPanel::draw_glass_panel(&mut self.comp_buf, self.w, self.h, &card, 12.0, 0.96, true, glow_rgb);
+        let hdr = format!("phone companion · ON · listening 0.0.0.0:{port}");
+        let (tm, th) = self.news_panel.card_meta_raster.rasterize_mask(&hdr);
+        NewsPanel::draw_card_mask(&mut self.comp_buf, self.w, self.h, &tm, th, card.left + 14, card.top + 10, 300, 18, [255, 215, 102], 0.95);
+        let (xm, xh) = self.news_panel.card_meta_raster.rasterize_mask("X");
+        NewsPanel::draw_card_mask(&mut self.comp_buf, self.w, self.h, &xm, xh, close_btn.left + 6, close_btn.top + 3, 18, 18, [236, 232, 220], 0.9);
+
+        let text_w = 290;
+        let line1 = format!("Scan QR or open: {urls_str}");
+        let (m1, h1) = self.news_panel.card_meta_raster.rasterize_mask_width(&line1, text_w, 36, true);
+        NewsPanel::draw_card_mask(&mut self.comp_buf, self.w, self.h, &m1, h1, card.left + 14, card.top + 36, text_w, 36, [250, 246, 236], 1.0);
+        let line2 = format!("Code: {code}  (5m)");
+        let (m2, h2) = self.news_panel.card_title_raster.rasterize_mask_width(&line2, text_w, 26, false);
+        NewsPanel::draw_card_mask(&mut self.comp_buf, self.w, self.h, &m2, h2, card.left + 14, card.top + 78, text_w, 26, [255, 224, 132], 1.0);
+        let (m3, h3) = self.news_panel.card_meta_raster.rasterize_mask("Use http:// (not https) · Private Wi-Fi");
+        NewsPanel::draw_card_mask(&mut self.comp_buf, self.w, self.h, &m3, h3, card.left + 14, card.bottom - 30, text_w, 20, [205, 198, 182], 0.85);
+
+        // Render QR code (33x33 @ 4px/module + 8px white quiet zone = 148x148)
+        let qr_url = format!("{primary_url}/pair?code={code}");
+        if let Some(qr) = phone_server::encode_qr_v4_l(&qr_url) {
+            let mod_px = 4i32;
+            let qz = 8i32;
+            let box_sz = 33 * mod_px + qz * 2;
+            let qx0 = card.right - box_sz - 12;
+            let qy0 = card.top + (card.bottom - card.top - box_sz) / 2 + 4;
+            for py in qy0.max(0)..(qy0 + box_sz).min(self.h) {
+                for px in qx0.max(0)..(qx0 + box_sz).min(self.w) {
+                    let mx = (px - qx0 - qz) / mod_px;
+                    let my = (py - qy0 - qz) / mod_px;
+                    let is_dark = px >= qx0 + qz
+                        && py >= qy0 + qz
+                        && mx >= 0
+                        && mx < 33
+                        && my >= 0
+                        && my < 33
+                        && qr[(my as usize) * 33 + (mx as usize)] != 0;
+                    let idx = ((py * self.w + px) as usize) * 4;
+                    if is_dark {
+                        self.comp_buf[idx] = 16;
+                        self.comp_buf[idx + 1] = 14;
+                        self.comp_buf[idx + 2] = 10;
+                        self.comp_buf[idx + 3] = 255;
+                    } else {
+                        self.comp_buf[idx] = 248;
+                        self.comp_buf[idx + 1] = 244;
+                        self.comp_buf[idx + 2] = 232;
+                        self.comp_buf[idx + 3] = 255;
+                    }
+                }
+            }
         }
     }
 
@@ -6601,6 +6950,9 @@ impl OverlayState {
             rects.push(card);
         }
         if let Some((card, _, _)) = self.file_search_rects() {
+            rects.push(card);
+        }
+        if let Some((card, _)) = self.phone_pair_rects() {
             rects.push(card);
         }
         if rects.is_empty() {
@@ -7428,7 +7780,7 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                         }
                     }
                     if !handled {
-                        if let Some((card, _, _)) = st.file_search_rects() {
+                        if let Some((card, _)) = st.phone_pair_rects() {
                             if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
                                 handled = true;
                             }
@@ -7555,6 +7907,18 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                             handled = true;
                         } else if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
                             handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some((card, close_btn)) = st.phone_pair_rects() {
+                            if lx >= close_btn.left && lx <= close_btn.right && ly >= close_btn.top && ly <= close_btn.bottom {
+                                if let Some(ref srv) = st.shared.lock().unwrap().phone_server {
+                                    srv.auth.lock().unwrap().show_pair_card = false;
+                                }
+                                handled = true;
+                            } else if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
+                                handled = true;
+                            }
                         }
                     }
                     if !handled {
@@ -7856,6 +8220,7 @@ fn main() {
         Arc::clone(&g.brain)
     };
     thread::spawn(move || brain_warm.warmup());
+    sync_phone_server(&shared);
     spawn_wake_word_thread(&shared);
 
     unsafe {
@@ -9303,6 +9668,10 @@ mod tests {
         // Missing weights fallback (no panic/crash)
         assert!(glass_ai::GlassAi::load_from_dir(std::path::Path::new(r"C:\nonexistent_glass_ai_dir")).is_err());
 
+        // Compound multi-step open_app routes to Gemini, not local
+        let comp = ai.predict("Switch tab to opera gx and open YouTube. Inside YouTube search chaos construct");
+        assert!(!comp.route_local, "compound command must route to Gemini");
+
         // Local AI default ON
         assert!(voice_id::VoiceProfileConfig::default().local_ai_enabled);
     }
@@ -9362,5 +9731,140 @@ mod tests {
             fast_lane::match_fast_lane("summarize this file"),
             Some(fast_lane::FastOutcome::SummarizeFile)
         ));
+    }
+
+    #[test]
+    fn test_phone_companion() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        // 1. Default OFF + empty token
+        let def = voice_id::VoiceProfileConfig::default();
+        assert!(!def.phone_companion_enabled);
+        assert!(def.phone_paired_token.is_empty());
+
+        // 2. Fast-lane toggles
+        assert!(matches!(
+            fast_lane::match_fast_lane("phone companion on"),
+            Some(fast_lane::FastOutcome::PhoneCompanion(true))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("unpair phone"),
+            Some(fast_lane::FastOutcome::UnpairPhone)
+        ));
+
+        // 3. Live local HTTP server: page, unpaired 401, wrong code 401 + 429 rate-limit, pair 200, cmd 200
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_cl = Arc::clone(&cmds);
+        let mut srv = phone_server::start_phone_server(
+            String::new(),
+            0,
+            || phone_server::PhoneStatusSnapshot {
+                mode: "idle".into(),
+                last_reply: "Ready.".into(),
+                pilot_prompt: None,
+            },
+            move |act| {
+                if let phone_server::PhoneAction::RunCommand(c) = act {
+                    cmds_cl.lock().unwrap().push(c);
+                }
+            },
+            |_| {},
+        )
+        .expect("start phone server");
+
+        let (port, valid_code) = {
+            let a = srv.auth.lock().unwrap();
+            let p: u16 = a.url.rsplit(':').next().unwrap().parse().unwrap();
+            (p, a.pairing_code.clone())
+        };
+
+        let http_req = |raw: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+
+        // Page GET /
+        let page = http_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(page.starts_with("HTTP/1.1 200 OK"));
+        assert!(page.contains("Glass Companion"));
+
+        // Unpaired GET /status -> 401
+        let unauth = http_req("GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        // Wrong code x5 -> 401 then 429 rate limit
+        for _ in 0..5 {
+            let body = r#"{"code":"000000"}"#;
+            let r = http_req(&format!(
+                "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(r.starts_with("HTTP/1.1 401"));
+        }
+        let body_lock = r#"{"code":"000000"}"#;
+        let locked = http_req(&format!(
+            "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body_lock}",
+            body_lock.len()
+        ));
+        assert!(locked.starts_with("HTTP/1.1 429"));
+
+        // Reset lockout for valid pair test
+        srv.auth.lock().unwrap().locked_until = None;
+        let body_ok = format!(r#"{{"code":"{valid_code}"}}"#);
+        let paired = http_req(&format!(
+            "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body_ok}",
+            body_ok.len()
+        ));
+        assert!(paired.starts_with("HTTP/1.1 200 OK"));
+        let json_part = paired.split("\r\n\r\n").nth(1).unwrap();
+        let tok = serde_json::from_str::<serde_json::Value>(json_part).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Paired command POST /cmd
+        let cmd_body = r#"{"text":"whats the weather"}"#;
+        let cmd_resp = http_req(&format!(
+            "POST /cmd HTTP/1.1\r\nHost: localhost\r\nX-Glass-Token: {tok}\r\nContent-Length: {}\r\n\r\n{cmd_body}",
+            cmd_body.len()
+        ));
+        assert!(cmd_resp.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(cmds.lock().unwrap().as_slice(), &["whats the weather"]);
+
+        // Simulate TLS ClientHello (0x16 0x03 0x01 ...) -> cleanly closed & logged
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00]).unwrap();
+            let mut tmp = [0u8; 16];
+            let n = s.read(&mut tmp).unwrap_or(0);
+            assert_eq!(n, 0);
+        }
+
+        // QR V4-L encoding succeeds for pairing URL
+        assert!(phone_server::encode_qr_v4_l("http://192.168.146.13:8765/pair?code=123456").is_some());
+
+        srv.stop();
+    }
+
+    #[test]
+    fn test_focus_and_click_timing() {
+        // 1. UI state signature + change check
+        let sig = actions::capture_ui_state_sig();
+        let (changed, _) = actions::wait_for_ui_change(&sig, 150, None);
+        let _ = changed;
+
+        // 2. Click timing includes 280ms hover + 90ms move + 100ms press + 120ms verify (>= 450ms)
+        let t0 = Instant::now();
+        let res = actions::click_at(500, 500, false, false, 0.05, None);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms >= 400,
+            "expected click sequence >= 400ms with hover/press delays, got {elapsed_ms}ms ({res})"
+        );
+        actions::clear_cursor_telemetry_for_test();
     }
 }
