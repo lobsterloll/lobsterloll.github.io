@@ -3,6 +3,7 @@
 mod actions;
 mod brain;
 mod camera;
+mod clip_files;
 mod fast_lane;
 mod glass_ai;
 mod pilot;
@@ -261,6 +262,11 @@ struct SharedState {
     pilot_click_decision: Option<bool>,
     pilot_hover: Option<bool>,
     pilot_wait_stop: Arc<AtomicBool>,
+    file_search_open: bool,
+    file_search_query: String,
+    file_matches: Vec<clip_files::FileMatch>,
+    file_search_hover: Option<usize>,
+    file_search_hover_close: bool,
     weather_cond: Arc<Mutex<(weather::WeatherKind, String)>>,
     math_steps: Vec<brain::MathStep>,
     math_reveal: usize,
@@ -319,6 +325,11 @@ impl SharedState {
             pilot_click_decision: None,
             pilot_hover: None,
             pilot_wait_stop: Arc::new(AtomicBool::new(false)),
+            file_search_open: false,
+            file_search_query: String::new(),
+            file_matches: Vec::new(),
+            file_search_hover: None,
+            file_search_hover_close: false,
             weather_cond: Arc::new(Mutex::new((weather::WeatherKind::None, String::new()))),
             math_steps: Vec::new(),
             math_reveal: 0,
@@ -1633,6 +1644,227 @@ fn run_conversation_loop(
                         g.math_steps.clear();
                         g.math_reveal = 0;
                         ("Cleared the math drawing.".to_string(), true, false, true)
+                    }
+                    FastOutcome::ClipboardInspect { rewrite } => {
+                        let clip = clip_files::read_clipboard(brain.runtime_dir());
+                        match clip {
+                            clip_files::ClipboardData::Empty => (
+                                "Your clipboard is empty.".to_string(),
+                                true,
+                                false,
+                                true,
+                            ),
+                            clip_files::ClipboardData::Files(files) => {
+                                let names: Vec<String> = files
+                                    .iter()
+                                    .take(6)
+                                    .map(|p| {
+                                        std::path::Path::new(p)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(p)
+                                            .to_string()
+                                    })
+                                    .collect();
+                                (
+                                    format!("On your clipboard: {}.", names.join(", ")),
+                                    true,
+                                    false,
+                                    true,
+                                )
+                            }
+                            clip_files::ClipboardData::ImagePath(img_path) => {
+                                if rewrite {
+                                    let _ = std::fs::remove_file(&img_path);
+                                    (
+                                        "You copied an image, so I can't rewrite it as text.".to_string(),
+                                        true,
+                                        false,
+                                        true,
+                                    )
+                                } else {
+                                    let fname = img_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|s| s.to_string());
+                                    let res = brain.ask(
+                                        "Describe what is in this copied image concisely.",
+                                        ScreenMode::Off,
+                                        "",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        false,
+                                        fname.as_deref(),
+                                        "",
+                                        "",
+                                        Some(&my_stop),
+                                    );
+                                    let _ = std::fs::remove_file(&img_path);
+                                    let msg = if res.reply.trim().is_empty() {
+                                        "I saw the copied image, but couldn't describe it.".to_string()
+                                    } else {
+                                        res.reply
+                                    };
+                                    (msg, true, false, true)
+                                }
+                            }
+                            clip_files::ClipboardData::Text(txt) => {
+                                if clip_files::looks_like_password_or_secret(&txt) {
+                                    (
+                                        "That looks like a password or secret key, so I won't read it aloud.".to_string(),
+                                        true,
+                                        false,
+                                        true,
+                                    )
+                                } else if rewrite {
+                                    let clipped: String = txt.chars().take(8000).collect();
+                                    let prompt = format!(
+                                        "Rewrite the following text per this request: \"{user_text}\". Put ONLY the rewritten text in reply with no extra commentary.\n\nTEXT:\n{clipped}"
+                                    );
+                                    let res = brain.ask(
+                                        &prompt,
+                                        ScreenMode::Off,
+                                        "",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        false,
+                                        None,
+                                        "",
+                                        "",
+                                        Some(&my_stop),
+                                    );
+                                    let rewritten = res.reply.trim().to_string();
+                                    if rewritten.is_empty() {
+                                        ("I couldn't rewrite that text.".to_string(), true, false, true)
+                                    } else if let Err(e) = clip_files::write_clipboard_text(&rewritten) {
+                                        (e, true, false, true)
+                                    } else {
+                                        ("Done, I've updated your clipboard.".to_string(), true, false, true)
+                                    }
+                                } else {
+                                    let clipped: String = txt.chars().take(8000).collect();
+                                    let prompt = format!(
+                                        "User request: \"{user_text}\". If the copied text is long, give a concise summary first.\n\nCOPIED TEXT:\n{clipped}"
+                                    );
+                                    let res = brain.ask(
+                                        &prompt,
+                                        ScreenMode::Off,
+                                        "",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        false,
+                                        None,
+                                        "",
+                                        "",
+                                        Some(&my_stop),
+                                    );
+                                    (res.reply, true, false, true)
+                                }
+                            }
+                        }
+                    }
+                    FastOutcome::FileSearch(q) => {
+                        let matches = clip_files::search_files(&q, 6);
+                        let count = matches.len();
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.file_search_query = q;
+                            g.file_matches = matches;
+                            g.file_search_open = count > 0;
+                            g.file_search_hover = None;
+                            g.file_search_hover_close = false;
+                        }
+                        if count == 0 {
+                            (
+                                "I didn't find any matching files in Desktop, Documents, Downloads, Pictures, or D:\\github.".to_string(),
+                                true,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                format!("Found {count} matches. Click one or say open the first one."),
+                                true,
+                                false,
+                                true,
+                            )
+                        }
+                    }
+                    FastOutcome::CloseFileSearch => {
+                        let mut g = shared.lock().unwrap();
+                        g.file_search_open = false;
+                        g.file_matches.clear();
+                        ("Closed the file results.".to_string(), true, false, true)
+                    }
+                    FastOutcome::OpenFileMatch(idx) => {
+                        let picked = shared.lock().unwrap().file_matches.get(idx).cloned();
+                        if let Some(m) = picked {
+                            let (ok, detail) = actions::open_target_detailed(&m.path);
+                            if ok {
+                                (format!("Opening {}.", m.name), true, false, true)
+                            } else {
+                                (detail, true, false, true)
+                            }
+                        } else {
+                            (
+                                "No matching file at that position. Ask me to find a file first.".to_string(),
+                                true,
+                                false,
+                                true,
+                            )
+                        }
+                    }
+                    FastOutcome::SummarizeFile => {
+                        let path_opt = clip_files::get_explorer_selected_file().or_else(|| {
+                            shared
+                                .lock()
+                                .unwrap()
+                                .file_matches
+                                .first()
+                                .map(|m| m.path.clone())
+                        });
+                        if let Some(p) = path_opt {
+                            match clip_files::read_file_for_summary(std::path::Path::new(&p)) {
+                                Ok(content) => {
+                                    let fname = std::path::Path::new(&p)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&p);
+                                    let prompt = format!(
+                                        "Summarize this file concisely first ({fname}):\n\n{content}"
+                                    );
+                                    let res = brain.ask(
+                                        &prompt,
+                                        ScreenMode::Off,
+                                        "",
+                                        "",
+                                        "",
+                                        "",
+                                        false,
+                                        false,
+                                        None,
+                                        "",
+                                        "",
+                                        Some(&my_stop),
+                                    );
+                                    (res.reply, true, false, true)
+                                }
+                                Err(limit_msg) => (limit_msg, true, false, true),
+                            }
+                        } else {
+                            (
+                                "Select a file in Explorer or search for a file first, then ask me to summarize it.".to_string(),
+                                true,
+                                false,
+                                true,
+                            )
+                        }
                     }
                 }
             } else if shared.lock().unwrap().pending_email_draft.is_some() {
@@ -5031,6 +5263,7 @@ impl OverlayState {
             self.email_panel
                 .render(&mut self.comp_buf, self.w, self.h, &self.cfg, time_s);
             self.render_wish_widgets();
+            self.render_file_search_card();
         }
         self.render_pilot_confirm_card();
         self.render_assistant_cursor();
@@ -6020,6 +6253,8 @@ impl OverlayState {
                         g.news_open = false;
                         g.email_open = false;
                         g.weather_show_until = None;
+                        g.file_search_open = false;
+                        g.file_matches.clear();
                     }
                     self.set_dot_intensity(0.0);
                     self.anim_mode = AnimMode::DotFadeIn;
@@ -6054,6 +6289,141 @@ impl OverlayState {
                     self.set_dot_intensity(dot_i);
                 }
             }
+        }
+    }
+
+    fn file_search_rects(&self) -> Option<(RECT, RECT, Vec<RECT>)> {
+        let g = self.shared.lock().unwrap();
+        if !g.file_search_open || g.file_matches.is_empty() {
+            return None;
+        }
+        let n = g.file_matches.len().min(6);
+        let cw = 430;
+        let row_h = 34;
+        let ch = 46 + (n as i32) * row_h;
+        let x = 36;
+        let y = (self.h - ch - 96).max(160);
+        let card = RECT {
+            left: x,
+            top: y,
+            right: x + cw,
+            bottom: y + ch,
+        };
+        let close_btn = RECT {
+            left: x + cw - 34,
+            top: y + 8,
+            right: x + cw - 10,
+            bottom: y + 32,
+        };
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let ry = y + 38 + (i as i32) * row_h;
+            rows.push(RECT {
+                left: x + 10,
+                top: ry,
+                right: x + cw - 10,
+                bottom: ry + row_h - 4,
+            });
+        }
+        Some((card, close_btn, rows))
+    }
+
+    fn render_file_search_card(&mut self) {
+        let Some((card, close_btn, rows)) = self.file_search_rects() else {
+            return;
+        };
+        let (matches, hover_row, hover_close) = {
+            let g = self.shared.lock().unwrap();
+            (
+                g.file_matches.clone(),
+                g.file_search_hover,
+                g.file_search_hover_close,
+            )
+        };
+        let glow_rgb = self.cfg.glow_rgb;
+        NewsPanel::draw_glass_panel(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &card,
+            12.0,
+            0.96,
+            false,
+            glow_rgb,
+        );
+        let (tm, th) = self.news_panel.card_meta_raster.rasterize_mask("files · click to open");
+        NewsPanel::draw_card_mask(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &tm,
+            th,
+            card.left + 14,
+            card.top + 10,
+            340,
+            18,
+            [255, 215, 102],
+            0.95,
+        );
+        if hover_close {
+            NewsPanel::draw_glass_panel(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &close_btn,
+                6.0,
+                0.9,
+                true,
+                glow_rgb,
+            );
+        }
+        let (xm, xh) = self.news_panel.card_meta_raster.rasterize_mask("X");
+        NewsPanel::draw_card_mask(
+            &mut self.comp_buf,
+            self.w,
+            self.h,
+            &xm,
+            xh,
+            close_btn.left + 7,
+            close_btn.top + 3,
+            18,
+            18,
+            [236, 232, 220],
+            0.9,
+        );
+        for (i, rr) in rows.iter().enumerate() {
+            let Some(m) = matches.get(i) else { break };
+            let hovered = hover_row == Some(i);
+            if hovered {
+                NewsPanel::draw_glass_panel(
+                    &mut self.comp_buf,
+                    self.w,
+                    self.h,
+                    rr,
+                    7.0,
+                    0.95,
+                    true,
+                    glow_rgb,
+                );
+            }
+            let lbl = format!("{}. {}", i + 1, m.name);
+            let (lm, lh) = self
+                .news_panel
+                .card_meta_raster
+                .rasterize_mask_width(&lbl, 386, 20, false);
+            NewsPanel::draw_card_mask(
+                &mut self.comp_buf,
+                self.w,
+                self.h,
+                &lm,
+                lh,
+                rr.left + 8,
+                rr.top + 5,
+                386,
+                20,
+                [248, 245, 236],
+                1.0,
+            );
         }
     }
 
@@ -6228,6 +6598,9 @@ impl OverlayState {
             }
         }
         if let Some((card, _, _)) = self.pilot_confirm_rects() {
+            rects.push(card);
+        }
+        if let Some((card, _, _)) = self.file_search_rects() {
             rects.push(card);
         }
         if rects.is_empty() {
@@ -7023,6 +7396,17 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                         } else {
                             st.shared.lock().unwrap().pilot_hover = None;
                         }
+                        if let Some((_, close_btn, rows)) = st.file_search_rects() {
+                            let hc = lx >= close_btn.left && lx <= close_btn.right && ly >= close_btn.top && ly <= close_btn.bottom;
+                            let hr = rows.iter().position(|r| lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom);
+                            let mut g = st.shared.lock().unwrap();
+                            g.file_search_hover_close = hc;
+                            g.file_search_hover = hr;
+                        } else {
+                            let mut g = st.shared.lock().unwrap();
+                            g.file_search_hover_close = false;
+                            g.file_search_hover = None;
+                        }
                         st.news_panel.handle_mouse_move(lx, ly, st.w, st.h);
                         st.email_panel.handle_mouse_move(lx, ly, st.w, st.h);
                     }
@@ -7041,6 +7425,13 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                     if let Some((card, _, _)) = st.pilot_confirm_rects() {
                         if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
                             handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some((card, _, _)) = st.file_search_rects() {
+                            if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
+                                handled = true;
+                            }
                         }
                     }
                     let mut focus_note_len: Option<(String, usize)> = None;
@@ -7164,6 +7555,25 @@ unsafe extern "system" fn widget_hit_wnd_proc(
                             handled = true;
                         } else if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
                             handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some((card, close_btn, rows)) = st.file_search_rects() {
+                            if lx >= close_btn.left && lx <= close_btn.right && ly >= close_btn.top && ly <= close_btn.bottom {
+                                let mut g = st.shared.lock().unwrap();
+                                g.file_search_open = false;
+                                g.file_matches.clear();
+                                handled = true;
+                            } else if let Some(ri) = rows.iter().position(|r| lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom) {
+                                if let Some(m) = st.shared.lock().unwrap().file_matches.get(ri).cloned() {
+                                    thread::spawn(move || {
+                                        let _ = actions::open_target_detailed(&m.path);
+                                    });
+                                }
+                                handled = true;
+                            } else if lx >= card.left && lx <= card.right && ly >= card.top && ly <= card.bottom {
+                                handled = true;
+                            }
                         }
                     }
                     if !handled {
@@ -8895,5 +9305,62 @@ mod tests {
 
         // Local AI default ON
         assert!(voice_id::VoiceProfileConfig::default().local_ai_enabled);
+    }
+
+    #[test]
+    fn test_clipboard_and_files() {
+        // 1. Password/secret detection
+        let dummy_ghp = format!("{}{}", "ghp_", "1234567890abcdef123456");
+        assert!(clip_files::looks_like_password_or_secret(&dummy_ghp));
+        assert!(clip_files::looks_like_password_or_secret("P@ssw0rd!2026"));
+        assert!(!clip_files::looks_like_password_or_secret("Meeting notes for tomorrow morning."));
+
+        // 2. Throwaway clipboard text write + read
+        let marker = "Glass throwaway clipboard summary test.";
+        assert!(clip_files::write_clipboard_text(marker).is_ok());
+        match clip_files::read_clipboard(&std::env::temp_dir()) {
+            clip_files::ClipboardData::Text(t) => assert_eq!(t, marker),
+            _ => panic!("expected clipboard text"),
+        }
+
+        // 3. Throwaway file search + summary read + binary guard
+        let tmp_dir = std::env::temp_dir().join("glass_clip_files_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let png_p = tmp_dir.join("throwaway_clip_test.png");
+        let txt_p = tmp_dir.join("throwaway_notes.txt");
+        let _ = std::fs::write(&png_p, &[0x89, b'P', b'N', b'G', 0, 1, 2]);
+        let _ = std::fs::write(&txt_p, "Quarterly plan: finish Glass Assistant Rust.");
+
+        let found = clip_files::search_files_in_roots("find that png throwaway_clip_test", &[tmp_dir.clone()], 6);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "throwaway_clip_test.png");
+
+        let txt_summary = clip_files::read_file_for_summary(&txt_p).unwrap();
+        assert!(txt_summary.contains("Quarterly plan"));
+        assert!(clip_files::read_file_for_summary(&png_p).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 4. Fast-lane detection
+        assert!(matches!(
+            fast_lane::match_fast_lane("summarize what I copied"),
+            Some(fast_lane::FastOutcome::ClipboardInspect { rewrite: false })
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("rewrite this nicer"),
+            Some(fast_lane::FastOutcome::ClipboardInspect { rewrite: true })
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("find my homework pdf"),
+            Some(fast_lane::FastOutcome::FileSearch(_))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("open the first one"),
+            Some(fast_lane::FastOutcome::OpenFileMatch(0))
+        ));
+        assert!(matches!(
+            fast_lane::match_fast_lane("summarize this file"),
+            Some(fast_lane::FastOutcome::SummarizeFile)
+        ));
     }
 }

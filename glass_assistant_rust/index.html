@@ -25,7 +25,7 @@
   <main style="max-width: 900px; margin: 0 auto; padding: 3rem 1.5rem 5rem;">
     <p><a href="/" class="text-link">← Back to LobsterLoll</a></p>
     <h1>Glass Assistant (Rust)</h1>
-    <p>A lightweight, borderless voice, screen, and camera assistant for Windows with a taskbar-safe golden holy-light UI, streamed voice, F8 interrupt with goal memory, situational stay-awake, secretary news &amp; Gmail/Calendar widgets with embedded browser, interactive wish widgets, math drawing, 5-second on-demand weather effects, optional wake word/Voice ID, circular camera eye, programmable <code>ui.rhai</code> self-editing, and saved customization profiles.</p>
+    <p>A lightweight, borderless voice, screen, and camera assistant for Windows with a taskbar-safe golden holy-light UI, tiny local Glass AI (32 intents, instant local lane), Pilot safety default ON, separate golden assistant cursor, clipboard summarize/rewrite/image, file search &amp; summary, streamed voice, F8 interrupt with goal memory, situational stay-awake, news &amp; Gmail/Calendar widgets with embedded browser, interactive wish widgets, math drawing, 5-second on-demand weather effects, optional wake word/Voice ID, circular camera eye, programmable <code>ui.rhai</code> self-editing, and saved customization profiles.</p>
 
     <div class="guide-notice">
       <strong>Requires Your Own Google Antigravity Sign-In</strong>
@@ -37,20 +37,20 @@
 
     <div class="guide-steps">
       <div class="guide-card">
-        <h3>1. Extract &amp; Run</h3>
-        <p>Extract <code>GlassAssistant-Windows.zip</code> to any folder, keep <code>ui.rhai</code> next to <code>glass_assistant_rust.exe</code>, and launch the exe. A breathing golden orb appears bottom-right.</p>
+        <h3>1. Extract &amp; Keep Files Together</h3>
+        <p>Extract <code>GlassAssistant-Windows.zip</code> to any folder. Keep <code>ui.rhai</code>, <code>glass_ai.bin</code>, and <code>glass_ai.json</code> beside <code>glass_assistant_rust.exe</code> so programmable UI and the local AI lane work right away. A breathing golden orb appears bottom-right.</p>
       </div>
       <div class="guide-card">
-        <h3>2. Wake, Interrupt &amp; Stay-Awake</h3>
-        <p>Press <code>F8</code> to wrap the work area in golden light (above your taskbar), auto-pause media, and talk. Press <code>F8</code> mid-task to interrupt and add to your goal. It stays awake when you need more help, and sleeps on <em>"play the movie"</em> or <em>"bye"</em>.</p>
+        <h3>2. Local AI, Pilot Safety &amp; Separate Cursor</h3>
+        <p>Simple commands route locally in microseconds (negated commands fall back to Gemini). Risky actions require confirmation (voice or clickable <strong>Yes</strong>/<strong>No</strong>; <code>Esc</code> stops immediately). Glass uses its own golden cursor without moving your mouse (cannot click games or elevated apps).</p>
       </div>
       <div class="guide-card">
-        <h3>3. Screen &amp; Camera Vision</h3>
-        <p>Ask about open windows, pages, or videos anytime. Say <em>"look at me"</em> for the camera eye, point to identify or highlight objects, or <em>"leave the camera there"</em> to keep it open.</p>
+        <h3>3. Clipboard, Files, Screen &amp; Camera</h3>
+        <p>Say <em>"summarize what I copied"</em>, <em>"rewrite this nicer"</em>, <em>"find my homework pdf"</em>, or <em>"summarize this file"</em>. Passwords on clipboard are never read aloud. Ask about your screen anytime, or say <em>"look at me"</em> for the camera eye.</p>
       </div>
       <div class="guide-card">
         <h3>4. Customize &amp; Save Profiles</h3>
-        <p>Say <em>"make a diamond in the middle of my screen"</em> or <em>"make a clock widget"</em>. On your first save, pick any folder to store your customizations and voice-switchable profiles.</p>
+        <p>Press <code>F8</code> to talk or interrupt mid-task. Say <em>"make a diamond in the middle of my screen"</em> or <em>"make a clock widget"</em>. On your first save, pick any folder to store your customizations and voice-switchable profiles.</p>
       </div>
     </div>
   </main>

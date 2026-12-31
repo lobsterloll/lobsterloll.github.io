@@ -9,12 +9,16 @@ A lightweight, borderless Windows desktop voice, screen, and camera assistant bu
 
 ## Quick Start
 1. Extract this ZIP to a folder of your choice.
-2. Make sure `ui.rhai` sits next to `glass_assistant_rust.exe`.
+2. Make sure `ui.rhai`, `glass_ai.bin`, and `glass_ai.json` sit next to `glass_assistant_rust.exe` (keeping `glass_ai.bin` + `glass_ai.json` beside the exe enables the instant local AI lane).
 3. Double-click `glass_assistant_rust.exe`. A small breathing golden orb appears in the bottom-right corner.
 4. Press **F8** to wake the assistant (golden light wraps the screen border, playing media auto-pauses, and it listens to your voice).
 5. Speak naturally. Press **F8** mid-reply or mid-task to interrupt and add to your current goal, or press **Esc** / say *"turn back into a dot"* / *"play the movie"* to return to the orb.
 
 ## Features
+- **Tiny Local Glass AI (Default ON)**: Built-in 32-intent local model (`glass_ai.bin` + `glass_ai.json`) routes simple commands (open/close app, widgets, media, volume, weather, camera, mode switches) locally in microseconds, with a negation guard (`don't`/`not`/`never`/`no`/`can't`/`won't`) and automatic Gemini fallback for complex tasks.
+- **Pilot Safety (Default ON)**: Hard confirmation gate before risky actions (deleting files, emptying Recycle Bin, uninstalling, closing apps, system settings, power, sending, buying, credentials block). Shows the exact target in a floating confirmation card with clickable **Yes**/**No**, voice yes/no, and instant **Esc** stop.
+- **Separate Golden Assistant Cursor (Default ON)**: Moves and clicks independently without hijacking your physical Windows mouse cursor (limit: cannot click inside games or elevated/admin apps without real mouse input).
+- **Clipboard & Files**: Ask *"what did I copy"*, *"summarize what I copied"*, *"rewrite this nicer"* (updates clipboard only when asked), describe copied images, or name copied files (refuses to read password-like secrets aloud). Search Desktop, Documents, Downloads, Pictures, and `D:\github` with *"find my homework pdf"* or *"where is ..."*, click or say *"open the first one"*, and *"summarize this file"* for text/docx/pdf.
 - **Golden Holy-Light UI (Taskbar-Safe)**: Breathing corner orb (orb-only idle screen), smooth work-area border wrap/unwrap animation above the Windows taskbar, speech-synced glow pulsing, yellow live speech subtitles for your words, and non-overlapping adaptive word-by-word reply text. Visible in screenshots by default (toggle with *"hide from screenshots"* / *"show in screenshots"* or tray menu).
 - **Secretary, News & Gmail/Calendar Widgets**: Ask *"show me today's news"*, *"check my email"*, *"what's on my calendar"*, or *"morning briefing"*. News and email cards coexist as minimal floating cards with an embedded WebView2 browser (clickable & keyboard-focusable), plus voice reminders and notes.
 - **Interactive Wish Widgets & Side Notes**: Say *"make me a calculator"*, *"make me a timer"*, *"make me a converter"*, or *"make me a notes widget"*. Drag, type, edit live by voice (*"make the calculator scientific"*), move/arrange (*"put email under news"*), or attach persistent side notes. Widgets disappear when returning to the orb.

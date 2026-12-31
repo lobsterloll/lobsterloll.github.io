@@ -43,6 +43,11 @@ pub enum FastOutcome {
     PilotSafety(bool),
     CursorPreview,
     ClearMath,
+    ClipboardInspect { rewrite: bool },
+    FileSearch(String),
+    CloseFileSearch,
+    OpenFileMatch(usize),
+    SummarizeFile,
     StopImmediate,
 }
 
@@ -674,6 +679,64 @@ pub fn match_fast_lane(user_text: &str) -> Option<FastOutcome> {
             text: reply_text.to_string(),
             actions: vec![action],
         });
+    }
+
+    if matches!(cleaned.as_str(), "close files" | "close file search" | "close search" | "hide files") {
+        return Some(FastOutcome::CloseFileSearch);
+    }
+    if cleaned.contains("what did i copy")
+        || cleaned.contains("what is on my clipboard")
+        || cleaned.contains("whats on my clipboard")
+        || cleaned.contains("summarize what i copied")
+        || cleaned.contains("summarize my clipboard")
+        || cleaned.contains("summarize clipboard")
+        || cleaned.contains("explain what i copied")
+        || cleaned.contains("explain my clipboard")
+    {
+        return Some(FastOutcome::ClipboardInspect { rewrite: false });
+    }
+    if cleaned.starts_with("rewrite this")
+        || cleaned.starts_with("rewrite what i copied")
+        || cleaned.starts_with("rewrite my clipboard")
+        || cleaned.contains("make what i copied")
+        || cleaned.contains("make my clipboard")
+    {
+        return Some(FastOutcome::ClipboardInspect { rewrite: true });
+    }
+    if matches!(
+        cleaned.as_str(),
+        "summarize this file" | "summarize the file" | "summarize selected file" | "summarize the selected file" | "what is in this file" | "whats in this file"
+    ) {
+        return Some(FastOutcome::SummarizeFile);
+    }
+    if cleaned.starts_with("open the first")
+        || cleaned == "open first"
+        || cleaned == "open number 1"
+        || cleaned == "open number one"
+    {
+        return Some(FastOutcome::OpenFileMatch(0));
+    }
+    if cleaned.starts_with("open the second")
+        || cleaned == "open second"
+        || cleaned == "open number 2"
+        || cleaned == "open number two"
+    {
+        return Some(FastOutcome::OpenFileMatch(1));
+    }
+    if cleaned.starts_with("open the third")
+        || cleaned == "open third"
+        || cleaned == "open number 3"
+        || cleaned == "open number three"
+    {
+        return Some(FastOutcome::OpenFileMatch(2));
+    }
+    if cleaned.starts_with("find that ")
+        || cleaned.starts_with("find my ")
+        || cleaned.starts_with("find file ")
+        || cleaned.starts_with("find the file ")
+        || cleaned.starts_with("where is ")
+    {
+        return Some(FastOutcome::FileSearch(user_text.to_string()));
     }
 
     for prefix in ["open ", "launch ", "start "] {
